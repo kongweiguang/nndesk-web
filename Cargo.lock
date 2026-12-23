@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-web"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "aead 0.6.1",
  "aes 0.9.4",
