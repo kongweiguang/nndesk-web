@@ -4,7 +4,7 @@
 // 携带当前构建哈希 `?v=<BUILD_ID>` 的 `.wasm` 走安全 Cache-First 秒开，未匹配哈希走 Network-First。
 
 const BUILD_ID = "__NNDESK_BUILD_ID__";
-const CACHE_NAME = `nndesk-web-${BUILD_ID}`;
+const CACHE_NAME = `nndesk-web-v2-${BUILD_ID}`;
 const PRECACHE_URLS = [
   "./",
   "./index.html",
@@ -27,6 +27,9 @@ const PRECACHE_URLS = [
   "./popout.js",
   "./ui_icons.js",
   "./ui_console.js",
+  "./ui_device_manage.js",
+  "./ui_device_mutations.js",
+  "./ui_device_session.js",
   "./ui_device_sync.js",
   "./ui_devices.js",
   "./ui_session_drawer.js",

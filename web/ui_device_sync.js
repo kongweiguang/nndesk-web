@@ -3,200 +3,303 @@
 
 import {
   fetchAccountDevices,
-  heartbeatBrowserController,
+  heartbeatDevice,
   projectAccountDevices,
-  registerBrowserController,
+  registerDevice,
   resolveDefaultRelayUrl,
-  saveAuthSession,
 } from "./api.js";
-import { detectBrowserClientName, ensureWasmLoaded } from "./transport.js";
-import { clearAccountDeviceSnapshot, localBrowserDevice, renderDevices, setSelectedItem } from "./ui_devices.js";
+import { LOCAL_BROWSER_KEY } from "./device_projection.js";
+import { ensureWasmLoaded } from "./transport.js";
+import {
+  clearAccountDeviceSnapshot,
+  infoMatchesDevice,
+  isAuthoritativeLocalBrowserName,
+  localBrowserDevice,
+  localBrowserDisplayName,
+  persistLocalBrowserName,
+  renderDevices,
+  setSelectedItem,
+} from "./ui_devices.js";
+import {
+  abortSessionRequests,
+  currentSessionGeneration,
+  ensureSessionAbortController,
+  expireCurrentAuth,
+  getMutationVersion,
+  isAbortError,
+  isCurrentAuthGeneration,
+  isNotFoundError,
+  isSessionRequestCurrent,
+  isUnauthorizedError,
+  stopAccountSyncTimer,
+} from "./ui_device_session.js";
 
-const $ = (id) => document.getElementById(id);
+export {
+  advanceAuthGeneration,
+  isCurrentAuthGeneration,
+  stopAccountSyncTimer,
+} from "./ui_device_session.js";
+export {
+  configureHostWol,
+  deleteHostDevice,
+  renameHostDevice,
+  renameLocalBrowserDevice,
+  toggleFavoriteHostDevice,
+} from "./ui_device_mutations.js";
+export { localBrowserDisplayName } from "./ui_devices.js";
 
-/**
- * 递增账号会话代次，使当前账号之前发出的请求无法再写入界面。
- */
-export function advanceAuthGeneration(state) {
-  state.authGeneration = (Number(state.authGeneration) || 0) + 1;
-  return state.authGeneration;
+const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
+
+/** 安全更新文本节点，允许在无 DOM 的契约测试中运行同一同步逻辑。 */
+function setText(id, text) {
+  const el = $(id);
+  if (el) el.textContent = text;
 }
 
-/**
- * 判断异步响应所属会话是否仍为当前账号代次。
- */
-export function isCurrentAuthGeneration(state, expectedGeneration) {
-  return expectedGeneration === state.authGeneration;
+/** 安全更新元素类名，避免测试环境缺失节点时阻断同步。 */
+function setClass(id, className) {
+  const el = $(id);
+  if (el) el.className = className;
 }
 
-/**
- * 清理账号设备同步周期计时器，避免登出后继续发送旧账号请求。
- */
-export function stopAccountSyncTimer(state) {
-  if (state.accountSyncTimer !== null && state.accountSyncTimer !== undefined) {
-    clearInterval(state.accountSyncTimer);
-  }
-  state.accountSyncTimer = null;
+/** 安全切换 hidden 属性。 */
+function setHidden(id, hidden) {
+  const el = $(id);
+  if (el) el.hidden = Boolean(hidden);
 }
 
-/**
- * 每 30 秒刷新完整设备快照并续期浏览器主控心跳；请求入口共用 syncInFlight 串行化。
- */
+/** 每 30 秒刷新完整设备快照并续期浏览器主控心跳；请求入口共用 syncInFlight 串行化。 */
 function ensureAccountSyncTimer(state, showToast) {
   if (state.accountSyncTimer !== null && state.accountSyncTimer !== undefined) return;
-  state.accountSyncTimer = setInterval(() => {
+  const timer = setInterval(() => {
     if (!state.auth?.token) return;
     void syncAccountAndDevices(state, showToast, true, { heartbeat: true });
   }, 30_000);
+  timer?.unref?.();
+  state.accountSyncTimer = timer;
 }
 
 /**
- * 让确认过期的当前会话立即退出；代次与令牌双重核验可隔离迟到的 401。
+ * 从 register/heartbeat/list 响应中提取权威本机名称并写入本地缓存；
+ * 仅更新本地显示缓存与内存条目，绝不反向发起 PATCH，避免写回循环。
  */
-function expireCurrentAuth(state, expectedGeneration, expiredAuth, showToast) {
-  if (!isCurrentAuthGeneration(state, expectedGeneration)) return;
-  if (state.auth?.token !== expiredAuth?.token) return;
+function applyAuthoritativeLocalName(state, record) {
+  if (!record || typeof record !== "object") return false;
+  const rawName = typeof record.name === "string" ? record.name.trim() : "";
+  if (!isAuthoritativeLocalBrowserName(rawName)) return false;
+  const saved = persistLocalBrowserName(rawName);
+  state.localBrowserName = saved;
+  if (Array.isArray(state.moreDevices)) {
+    state.moreDevices = state.moreDevices.map((device) => {
+      if (!device || typeof device !== "object") return device;
+      const isLocal = Boolean(device.is_local) || device.local_key === LOCAL_BROWSER_KEY;
+      return isLocal ? { ...device, name: saved } : device;
+    });
+  }
+  return true;
+}
 
-  stopAccountSyncTimer(state);
-  state.auth = null;
-  const expiryGeneration = advanceAuthGeneration(state);
-  saveAuthSession(null);
-  clearAccountDeviceSnapshot(state);
-  if (!isCurrentAuthGeneration(state, expiryGeneration)) return;
-  $("account-label").textContent = "登录账号";
-  $("account-dot").className = "dot";
-  $("account-logged-out").hidden = false;
-  $("account-logged-in").hidden = true;
-  showToast("登录已过期，请重新登录");
+/** 在完整设备快照中查找匹配本机 EndpointId 的权威记录。 */
+function findLocalRecordInList(devices, endpointId) {
+  const key = String(endpointId ?? "").trim().toLowerCase();
+  if (!key || !Array.isArray(devices)) return null;
+  return (
+    devices.find(
+      (device) =>
+        device &&
+        typeof device === "object" &&
+        String(device.endpoint_id ?? "").trim().toLowerCase() === key
+    ) || null
+  );
 }
 
 /**
  * 通过捕获的账号代次执行一次完整设备同步；每个网络等待点后都先验证会话仍有效。
+ * 心跳 404 时自动重新注册一次主控节点；列表提交前同时核对会话代次与 mutationVersion。
  */
 async function runAccountDeviceSync(state, showToast, quiet, expectedGeneration, auth, heartbeat) {
-  const serverUrl = auth.serverUrl || state.settings.serverUrl;
-  const relayUrl = resolveDefaultRelayUrl(serverUrl, state.settings.relayUrl);
+  const serverUrl = auth.serverUrl || state.settings?.serverUrl || "";
+  const relayUrl = resolveDefaultRelayUrl(serverUrl, state.settings?.relayUrl || "");
   const syncWarnings = [];
+  const controller = ensureSessionAbortController(state);
+  const signal = controller.signal;
+  const stillCurrent = () =>
+    isSessionRequestCurrent(state, expectedGeneration, auth) && !signal.aborted;
+
   try {
-    let endpointId = state.localEndpointId || "";
-    if (heartbeat) {
-      if (!endpointId) {
-        const wasm = await ensureWasmLoaded();
-        if (!isCurrentAuthGeneration(state, expectedGeneration)) return;
-        endpointId = wasm.get_or_create_browser_identity().endpoint_id;
-        state.localEndpointId = endpointId;
-        $("local-ep-display").value = endpointId;
-      }
-      try {
-        await heartbeatBrowserController(serverUrl, auth.token, endpointId, relayUrl);
-      } catch (err) {
-        if (err?.status === 401) throw err;
-        syncWarnings.push(`主控心跳未续期：${err?.message || err}`);
-      }
-      if (!isCurrentAuthGeneration(state, expectedGeneration)) return;
-    } else {
+    let endpointId = String(state.localEndpointId || "").trim();
+    const updateLocalEndpointDisplay = () => {
+      const display = $("local-ep-display");
+      if (display) display.value = endpointId;
+    };
+    const resolveLocalEndpointId = async () => {
+      if (endpointId) return endpointId;
       const wasm = await ensureWasmLoaded();
-      if (!isCurrentAuthGeneration(state, expectedGeneration)) return;
-      endpointId = wasm.get_or_create_browser_identity().endpoint_id;
+      if (!stillCurrent()) return "";
+      const identity = wasm.get_or_create_browser_identity();
+      endpointId = String(identity?.endpoint_id || "").trim();
+      if (!endpointId) return "";
       state.localEndpointId = endpointId;
-      $("local-ep-display").value = endpointId;
+      updateLocalEndpointDisplay();
+      return endpointId;
+    };
+
+    if (heartbeat) {
+      endpointId = await resolveLocalEndpointId();
+      if (!stillCurrent() || !endpointId) return;
       try {
-        await registerBrowserController(
+        const record = await heartbeatDevice(serverUrl, auth.token, endpointId, relayUrl, { signal });
+        if (!stillCurrent()) return;
+        applyAuthoritativeLocalName(state, record);
+      } catch (err) {
+        if (isAbortError(err)) return;
+        if (isUnauthorizedError(err)) throw err;
+        if (isNotFoundError(err)) {
+          try {
+            const record = await registerDevice(
+              serverUrl,
+              auth.token,
+              endpointId,
+              localBrowserDisplayName(),
+              relayUrl,
+              { signal }
+            );
+            if (!stillCurrent()) return;
+            applyAuthoritativeLocalName(state, record);
+          } catch (regErr) {
+            if (isAbortError(regErr)) return;
+            if (isUnauthorizedError(regErr)) throw regErr;
+            syncWarnings.push(`主控端自动重新注册失败：${regErr?.message || regErr}`);
+          }
+        } else {
+          syncWarnings.push(`主控心跳未续期：${err?.message || err}`);
+        }
+      }
+      if (!stillCurrent()) return;
+    } else {
+      endpointId = await resolveLocalEndpointId();
+      if (!stillCurrent()) return;
+      try {
+        const record = await registerDevice(
           serverUrl,
           auth.token,
           endpointId,
-          detectBrowserClientName(),
-          relayUrl
+          localBrowserDisplayName(),
+          relayUrl,
+          { signal }
         );
+        if (!stillCurrent()) return;
+        applyAuthoritativeLocalName(state, record);
       } catch (err) {
-        if (err?.status === 401) throw err;
+        if (isAbortError(err)) return;
+        if (isUnauthorizedError(err)) throw err;
         syncWarnings.push(`浏览器主控注册失败：${err?.message || err}`);
       }
-      if (!isCurrentAuthGeneration(state, expectedGeneration)) return;
+      if (!stillCurrent()) return;
     }
 
-    const response = await fetchAccountDevices(serverUrl, auth.token);
-    if (!isCurrentAuthGeneration(state, expectedGeneration)) return;
-    const previousMore = state.moreDevices || [];
+    const requestMutationVersion = getMutationVersion(state);
+    const response = await fetchAccountDevices(serverUrl, auth.token, { signal });
+    if (!stillCurrent()) return;
+    if (getMutationVersion(state) !== requestMutationVersion) {
+      // 在途 GET 发起后已有 PATCH/DELETE 提交，丢弃旧快照避免回滚新状态。
+      return;
+    }
+
+    const matchingLocal = findLocalRecordInList(response.devices, endpointId);
+    if (matchingLocal) applyAuthoritativeLocalName(state, matchingLocal);
+
+    const previousMore = Array.isArray(state.moreDevices) ? state.moreDevices.slice() : [];
     const snapshot = projectAccountDevices(response.devices, {
       localEndpointId: endpointId,
-      localName: detectBrowserClientName(),
+      localName: localBrowserDisplayName(),
       localOs: localBrowserDevice(state).os,
     });
     state.devices = snapshot.devices;
     state.moreDevices = snapshot.moreDevices;
 
     if (state.selectedItem?.kind === "host") {
-      const selectedEndpointId = state.selectedItem.endpointId.toLowerCase();
-      if (!state.devices.some((device) => String(device.endpoint_id ?? "").toLowerCase() === selectedEndpointId)) {
+      const selectedEndpointId = String(state.selectedItem.endpointId ?? "").toLowerCase();
+      if (
+        !state.devices.some(
+          (device) => String(device.endpoint_id ?? "").toLowerCase() === selectedEndpointId
+        )
+      ) {
         setSelectedItem(state, null);
       }
     } else if (state.selectedItem?.kind === "info") {
-      const selectedEndpointId = state.selectedItem.endpointId.toLowerCase();
-      const remains = state.moreDevices.some(
-        (device) => String(device.endpoint_id ?? "").toLowerCase() === selectedEndpointId
-      );
-      const wasLocal = previousMore.some(
-        (device) => device.is_local && String(device.endpoint_id ?? "").toLowerCase() === selectedEndpointId
-      );
-      if (!remains && wasLocal) {
-        setSelectedItem(state, { kind: "info", endpointId });
-      } else if (!remains) {
-        setSelectedItem(state, null);
+      let remains = state.moreDevices.some((device) => infoMatchesDevice(state.selectedItem, device));
+      if (!remains) {
+        const previousMatch = previousMore.find((device) => infoMatchesDevice(state.selectedItem, device));
+        if (previousMatch?.is_local) {
+          const local = state.moreDevices.find((device) => device?.is_local);
+          setSelectedItem(state, {
+            kind: "info",
+            key: LOCAL_BROWSER_KEY,
+            endpointId: local?.endpoint_id || endpointId,
+          });
+          remains = true;
+        }
       }
+      if (!remains) setSelectedItem(state, null);
     } else if (state.devices.length) {
-      setSelectedItem(state, { kind: "host", endpointId: String(state.devices[0].endpoint_id ?? "") });
+      setSelectedItem(state, {
+        kind: "host",
+        endpointId: String(state.devices[0].endpoint_id ?? ""),
+      });
     }
 
     renderDevices(state);
     if (!quiet) {
       const warning = syncWarnings.length ? `；${syncWarnings.join("；")}` : "";
-      showToast(`已同步 ${state.devices.length} 台设备${warning}`);
+      if (typeof showToast === "function") showToast(`已同步 ${state.devices.length} 台设备${warning}`);
     }
   } catch (err) {
+    if (isAbortError(err)) return;
     if (!isCurrentAuthGeneration(state, expectedGeneration)) return;
-    if (err.status === 401) {
+    if (isUnauthorizedError(err)) {
       expireCurrentAuth(state, expectedGeneration, auth, showToast);
-    } else if (!quiet) {
-      showToast(`同步失败：${err.message}`);
+    } else if (!quiet && typeof showToast === "function") {
+      showToast(`同步失败：${err?.message || err}`);
     }
   }
 }
 
 /**
- * 同步账号设备快照并按账号代次串行化；定时、前台恢复和手动入口共享同一 in-flight 请求。
+ * 同步账号设备快照并按账号代次串行化；同代次定时/前台/手动入口共享 in-flight 请求，
+ * 旧账号请求被中止后不阻塞新账号立即发起自己的同步。
  */
-export function syncAccountAndDevices(state, showToast, quiet = false, { heartbeat = false, expectedGeneration } = {}) {
-  const generation = expectedGeneration ?? state.authGeneration;
+export function syncAccountAndDevices(
+  state,
+  showToast,
+  quiet = false,
+  { heartbeat = false, expectedGeneration } = {}
+) {
+  const generation = expectedGeneration ?? currentSessionGeneration(state);
   if (!isCurrentAuthGeneration(state, generation)) return Promise.resolve();
   if (!state.auth?.token) {
     stopAccountSyncTimer(state);
-    $("account-label").textContent = "登录账号";
-    $("account-dot").className = "dot";
-    $("account-logged-out").hidden = false;
-    $("account-logged-in").hidden = true;
+    abortSessionRequests(state);
+    setText("account-label", "登录账号");
+    setClass("account-dot", "dot");
+    setHidden("account-logged-out", false);
+    setHidden("account-logged-in", true);
     clearAccountDeviceSnapshot(state);
     return Promise.resolve();
   }
 
   const auth = state.auth;
-  $("account-label").textContent = auth.user?.username || "已登录";
-  $("account-dot").className = "dot online";
-  $("account-logged-out").hidden = true;
-  $("account-logged-in").hidden = false;
-  $("acc-user-title").textContent = `账号：${auth.user?.username || ""}`;
-  $("acc-user-meta").textContent = `服务器：${auth.serverUrl}`;
+  setText("account-label", auth.user?.username || "已登录");
+  setClass("account-dot", "dot online");
+  setHidden("account-logged-out", true);
+  setHidden("account-logged-in", false);
+  setText("acc-user-title", `账号：${auth.user?.username || ""}`);
+  setText("acc-user-meta", `服务器：${auth.serverUrl}`);
 
   const inFlight = state.syncInFlight;
-  if (inFlight) {
-    if (inFlight.generation === generation) {
-      if (heartbeat) inFlight.refreshAfter = true;
-      return inFlight.promise;
-    }
-    return inFlight.promise.then(() => {
-      if (!isCurrentAuthGeneration(state, generation)) return;
-      return syncAccountAndDevices(state, showToast, quiet, { heartbeat, expectedGeneration: generation });
-    });
+  if (inFlight && inFlight.generation === generation) {
+    if (heartbeat) inFlight.refreshAfter = true;
+    return inFlight.promise;
   }
 
   ensureAccountSyncTimer(state, showToast);
@@ -205,7 +308,10 @@ export function syncAccountAndDevices(state, showToast, quiet = false, { heartbe
   flight.promise = runAccountDeviceSync(state, showToast, quiet, generation, auth, heartbeat).finally(() => {
     if (state.syncInFlight === flight) state.syncInFlight = null;
     if (flight.refreshAfter && isCurrentAuthGeneration(state, generation) && state.auth?.token) {
-      void syncAccountAndDevices(state, showToast, true, { heartbeat: true, expectedGeneration: generation });
+      void syncAccountAndDevices(state, showToast, true, {
+        heartbeat: true,
+        expectedGeneration: generation,
+      });
     }
   });
   return flight.promise;

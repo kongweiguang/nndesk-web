@@ -8,9 +8,12 @@ import { ensureWasmLoaded } from "./transport.js";
 import { copyTextSafely } from "./ui_icons.js";
 import {
   clearAccountDeviceSnapshot,
+  localBrowserDisplayName,
   renderDevices,
+  selectedMoreDevice,
   switchConsoleView,
 } from "./ui_devices.js";
+import { wireDeviceManagementEvents } from "./ui_device_manage.js";
 import {
   advanceAuthGeneration,
   isCurrentAuthGeneration,
@@ -20,6 +23,7 @@ import {
 
 export {
   clearAccountDeviceSnapshot,
+  localBrowserDisplayName,
   renderDevices,
   switchConsoleView,
 } from "./ui_devices.js";
@@ -28,6 +32,11 @@ export {
   isCurrentAuthGeneration,
   stopAccountSyncTimer,
   syncAccountAndDevices,
+  configureHostWol,
+  deleteHostDevice,
+  renameHostDevice,
+  renameLocalBrowserDevice,
+  toggleFavoriteHostDevice,
 } from "./ui_device_sync.js";
 
 const RECENT_KEY = "nndesk_web_recent_v1";
@@ -137,6 +146,12 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
     const next = state.activeConsoleView === target ? state.lastMainView || "assist" : target;
     switchConsoleView(state, next);
     renderDevices(state);
+    if (next === "settings") {
+      const localNameInput = $("set-local-browser-name");
+      if (localNameInput && document.activeElement !== localNameInput) {
+        localNameInput.value = localBrowserDisplayName();
+      }
+    }
   };
 
   document.addEventListener("visibilitychange", () => {
@@ -239,6 +254,7 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
       const id = wasm.get_or_create_browser_identity();
       state.localEndpointId = id.endpoint_id;
       $("local-ep-display").value = id.endpoint_id;
+      renderDevices(state);
       const ok = await copyTextSafely(id.endpoint_id);
       showToast(ok ? "已复制浏览器 EndpointId" : "剪贴板写入受限，请手动复制输入框内容");
     } catch (err) {
@@ -340,11 +356,11 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
   };
   $("btn-dev-info-copy-ep").onclick = async () => {
     if (state.selectedItem?.kind !== "info") return;
-    const device = state.moreDevices.find(
-      (item) => String(item.endpoint_id ?? "").toLowerCase() === state.selectedItem.endpointId.toLowerCase()
-    );
+    const device = selectedMoreDevice(state);
     if (!device?.endpoint_id) return;
     const ok = await copyTextSafely(device.endpoint_id);
     showToast(ok ? "已复制主控端 EndpointId" : "剪贴板写入受限，请检查浏览器权限");
   };
+
+  wireDeviceManagementEvents({ state, showToast, selectedHost });
 }
