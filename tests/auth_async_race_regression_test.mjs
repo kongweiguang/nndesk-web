@@ -1,37 +1,24 @@
 // @author kongweiguang
-// R1/R1.1/N2 认证回归：迟到响应、存储原文竞争、重复事件幂等与成功响应必填字段。
+// R1/R1.1/N2/R4 认证回归：异步竞态、存储互斥、必填字段及锁异常降级。
 
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
 
 import {
-  AUTH_SESSION_KEY,
-  AUTH_SESSION_LOCK_NAME,
-  commitAuthSessionIfUnchanged,
-  loadAuthSession,
-  loginAccount as loginAccountRequest,
-  registerAccount as registerAccountRequest,
-  saveAuthSession,
+  AUTH_SESSION_KEY, AUTH_SESSION_LOCK_NAME, commitAuthSessionIfUnchanged, loadAuthSession,
+  loginAccount as loginAccountRequest, registerAccount as registerAccountRequest, saveAuthSession,
 } from "../web/api.js";
 import { AccountAuthController } from "../web/auth_form.js";
 import { convergeAuthSession, wireAuthStorageEvents } from "../web/ui_console.js";
 import {
-  currentSessionGeneration,
-  registerAccountSessionResetHandler,
-  renderAccountSession,
-  stopAccountSyncTimer,
+  currentSessionGeneration, registerAccountSessionResetHandler,
+  renderAccountSession, stopAccountSyncTimer,
 } from "../web/ui_device_session.js";
 import {
-  createLockController,
-  createMemoryWebLocks,
-  deferred,
-  jsonResponse,
-  makeAuthResponse,
-  makeDeviceView,
-  makeState,
-  withFetch,
-  withHarness,
+  captureUnhandledRejections, createLockController, createMemoryWebLocks, deferred,
+  installLockRequestFailure, jsonResponse, makeAuthResponse, makeDeviceView, makeState,
+  withFetch, withHarness,
 } from "./support/account_session_harness.mjs";
 
 const wasmStubSource = `
@@ -474,4 +461,33 @@ test("N3 QuotaExceededError 显示明确存储错误，不触发成功或外部�
     assert.equal(locks.maxActive, 1);
     controller.destroy();
   });
+});
+
+test("R4 locks.request 拒绝时 login/register 均显示存储错误并恢复表单", async () => {
+  for (const mode of ["login", "register"]) {
+    await withHarness(async () => {
+      const error = new Error("locks denied");
+      error.name = "SecurityError";
+      installLockRequestFailure(error);
+      let authenticated = 0;
+      let external = 0;
+      const { controller, elements } = createLockController(mode, makeAuthResponse("token-alice", "alice"), {
+        onAuthenticated: () => { authenticated += 1; },
+        onExternalSessionChange: () => { external += 1; },
+      });
+      const { errors } = await captureUnhandledRejections(() =>
+        controller.submit({ preventDefault() {} })
+      );
+      assert.equal(errors.length, 0);
+      assert.equal(authenticated, 0);
+      assert.equal(external, 0);
+      assert.equal(elements.error.hidden, false);
+      assert.equal(
+        elements.error.textContent,
+        "登录成功，但浏览器无法保存登录状态，请检查站点存储权限或清理存储空间"
+      );
+      assert.equal(elements.serverUrl.disabled, false);
+      assert.equal(controller.authSubmitting, false);
+    });
+  }
 });

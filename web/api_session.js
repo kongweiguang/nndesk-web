@@ -1,5 +1,5 @@
 // @author kongweiguang
-// 账号会话持久化与跨标签页所有权判定：单次快照、Web Locks 互斥及无锁同步降级。
+// 账号会话持久化与跨标签页所有权判定：单次快照、Web Locks 互斥及异常安全降级。
 
 export const AUTH_SESSION_KEY = "nndesk_web_auth_session_v1";
 export const AUTH_SESSION_LOCK_NAME = "nndesk_web_auth_session_v1_lock";
@@ -63,14 +63,46 @@ export function authSessionMatches(session, expectedServerUrl, expectedToken) {
 }
 
 /**
- * 在跨标签页同名锁内执行短时同步存储操作；无 Web Locks 时直接执行，保持旧浏览器和测试环境可用。
- * 调用方不得把网络请求、WASM 或设备同步放进 fn，避免长时间独占认证存储锁。
+ * 安全探测 Web Locks：无接口返回 null，getter/.request 访问异常返回 { error }，正常返回绑定后的 request。
+ * 将能力缺失与受限浏览器的属性访问异常分开，避免 SecurityError 被误当成浏览器不支持锁。
  */
-export async function withAuthSessionLock(fn) {
-  if (typeof navigator !== "undefined" && typeof navigator.locks?.request === "function") {
-    return navigator.locks.request(AUTH_SESSION_LOCK_NAME, async () => fn());
+function getWebLocks() {
+  try {
+    if (typeof navigator === "undefined") return null;
+    const locks = navigator.locks;
+    if (!locks || typeof locks.request !== "function") return null;
+    return { request: locks.request.bind(locks) };
+  } catch (error) {
+    return { error };
   }
-  return fn();
+}
+
+/**
+ * 在跨标签页同名锁内执行短时同步存储操作；无接口时直接执行 fn。
+ * 锁获取异常可降级、抛出或交给 onLockError(error) 转换；entered 后的错误原样抛出，绝不重跑 fn。
+ */
+export async function withAuthSessionLock(fn, { onLockError = "fallback" } = {}) {
+  let entered = false;
+  const handleLockError = (error) => {
+    if (entered) throw error;
+    if (typeof onLockError === "function") return onLockError(error);
+    if (onLockError === "throw") throw error;
+    return fn();
+  };
+
+  const capability = getWebLocks();
+  if (capability?.error) return handleLockError(capability.error);
+  if (!capability) return fn();
+
+  try {
+    const request = capability.request(AUTH_SESSION_LOCK_NAME, async () => {
+      entered = true;
+      return fn();
+    });
+    return await request;
+  } catch (error) {
+    return handleLockError(error);
+  }
 }
 
 /**
@@ -95,14 +127,25 @@ export function commitAuthSessionCore(expectedRawSession, nextSession, shouldCom
   }
 }
 
-/** 在认证存储锁内提交登录/注册结果，锁等待期间再次执行 shouldCommit，拒绝迟到旧提交。 */
+/**
+ * 在认证存储锁内提交登录/注册结果。
+ * 真正无接口时降级单次快照 CAS；能力探测或锁获取异常则返回 storage_error，绝不无锁覆写他页会话。
+ */
 export async function commitAuthSessionIfUnchanged(
   expectedRawSession,
   nextSession,
   { shouldCommit } = {}
 ) {
-  return withAuthSessionLock(() =>
-    commitAuthSessionCore(expectedRawSession, nextSession, shouldCommit)
+  return withAuthSessionLock(
+    () => commitAuthSessionCore(expectedRawSession, nextSession, shouldCommit),
+    {
+      onLockError: (error) => ({
+        saved: false,
+        reason: "storage_error",
+        currentSession: parseRawAuthSession(readRawAuthSession()),
+        error,
+      }),
+    }
   );
 }
 
@@ -111,27 +154,47 @@ export function saveAuthSessionIfUnchanged(expectedRawSession, nextSession) {
   return commitAuthSessionCore(expectedRawSession, nextSession);
 }
 
-/** 清理旧会话的同步核心；读取、匹配和删除使用同一快照，除空 Token 前置拒绝外只读一次。 */
+/**
+ * 清理旧会话的同步核心；返回 matched/cleared/error 以区分“无旧会话”和“匹配但删除失败”。
+ * 除空 Token 前置拒绝外只读一次，删除异常就地转换，不中断调用方的后续网络流程。
+ */
 function clearAuthSessionCore(expectedServerUrl, expectedToken) {
-  if (!expectedToken) return false;
+  if (!expectedToken) return { cleared: false, matched: false, error: null };
   const { session: current } = readAuthSessionSnapshot();
-  if (!authSessionMatches(current, expectedServerUrl, expectedToken)) return false;
+  if (!authSessionMatches(current, expectedServerUrl, expectedToken)) {
+    return { cleared: false, matched: false, error: null };
+  }
   try {
     localStorage.removeItem(AUTH_SESSION_KEY);
-    return true;
-  } catch {
-    return false;
+    return { cleared: true, matched: true, error: null };
+  } catch (error) {
+    return { cleared: false, matched: true, error };
   }
 }
 
-/** 同步条件清理旧会话，供无 Web Locks 的环境及需要立即完成存储清理的调用方使用。 */
+/** 同步条件清理旧会话，保持既有 boolean 返回签名。 */
 export function clearAuthSessionIfMatching(expectedServerUrl, expectedToken) {
-  return clearAuthSessionCore(expectedServerUrl, expectedToken);
+  return clearAuthSessionCore(expectedServerUrl, expectedToken).cleared;
 }
 
-/** 在与登录/注册相同的锁内条件清理旧会话，避免旧登出删除并发写入的新账号。 */
+/**
+ * 尽力执行锁内条件清理并返回明确结构。
+ * 能力探测或锁获取异常时降级执行一次 clearAuthSessionCore；锁内错误不重试，异常转换为结果而非未处理拒绝。
+ */
+export async function tryClearAuthSessionIfMatchingLocked(expectedServerUrl, expectedToken) {
+  try {
+    return await withAuthSessionLock(() =>
+      clearAuthSessionCore(expectedServerUrl, expectedToken)
+    );
+  } catch (error) {
+    return { cleared: false, matched: false, error };
+  }
+}
+
+/** 保持既有 boolean 签名的锁内清理入口，供旧调用方和后台最佳努力清理使用。 */
 export async function clearAuthSessionIfMatchingLocked(expectedServerUrl, expectedToken) {
-  return withAuthSessionLock(() => clearAuthSessionCore(expectedServerUrl, expectedToken));
+  const result = await tryClearAuthSessionIfMatchingLocked(expectedServerUrl, expectedToken);
+  return result.cleared;
 }
 
 /** 判断存储中是否已出现其他账号会话；单次快照用于身份轮换和旧 DELETE 前置检查。 */

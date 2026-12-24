@@ -8,8 +8,8 @@ import {
 } from "./api_http.js";
 import {
   authSessionMatches,
-  clearAuthSessionIfMatchingLocked,
   hasConflictingAuthSession,
+  tryClearAuthSessionIfMatchingLocked,
   loadAuthSession,
 } from "./api_session.js";
 
@@ -35,7 +35,19 @@ export async function logoutAccount(
     ).trim();
   }
 
-  await clearAuthSessionIfMatchingLocked(baseUrl, token);
+  let localClearResult;
+  try {
+    localClearResult = await tryClearAuthSessionIfMatchingLocked(baseUrl, token);
+  } catch (error) {
+    localClearResult = { cleared: false, matched: false, error };
+  }
+  const localCleared =
+    !localClearResult.error &&
+    (!localClearResult.matched || localClearResult.cleared);
+  const localClearError =
+    localClearResult.error ||
+    (localCleared ? null : new Error("浏览器未能清除本地登录状态"));
+  // 本地清理失败只记录结果，绝不中断后续身份解析、DELETE 或 POST。
   // 存储已属于新账号时不得用当前 WASM 身份猜测旧解绑目标，避免把新浏览器误报为已解绑。
   if (!resolvedEndpointId && !hasConflictAtStart && typeof resolveEndpointId === "function") {
     try {
@@ -64,6 +76,8 @@ export async function logoutAccount(
     unbindError: null,
     logoutStatus: token ? "failed" : "skipped",
     logoutError: null,
+    localCleared,
+    localClearError,
   };
   if (token && resolvedEndpointId && canUseBrowserIdentity) {
     try {

@@ -23,6 +23,7 @@ export {
   readRawAuthSession,
   saveAuthSession,
   saveAuthSessionIfUnchanged,
+  tryClearAuthSessionIfMatchingLocked,
   withAuthSessionLock,
 } from "./api_session.js";
 export { createApiAbortError, deleteDevice, patchDevice } from "./api_http.js";

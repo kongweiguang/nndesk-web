@@ -14,7 +14,11 @@ import {
   currentSessionGeneration, expireCurrentAuth, isCurrentAuthGeneration,
   registerAccountSessionResetHandler, stopAccountSyncTimer,
 } from "../web/ui_device_session.js";
-import { deferred, jsonResponse, makeDeviceView, makeState, withFetch, withHarness } from "./support/account_session_harness.mjs";
+import {
+  captureUnhandledRejections, createLockController, deferred, installLockGetterFailure,
+  installLockRequestFailure, jsonResponse, makeAuthResponse, makeDeviceView, makeState,
+  withFetch, withHarness,
+} from "./support/account_session_harness.mjs";
 
 // 与现有设备测试相同，只替换动态 WASM 胶水；被测会话、同步和 API 模块均走真实实现。
 const wasmStubSource = `
@@ -351,5 +355,84 @@ test("B4 旧页 401 不删除新页会话，storage 事件使旧代次失效并�
       stopAccountSyncTimer(tabB);
       delete globalThis.__nndeskRegressionWasmIdentity;
     }
+  });
+});
+
+test("R4 locks.request 拒绝时 401 同步恢复登录 UI 且无未处理拒绝", async () => {
+  await withHarness(async (harness) => {
+    const error = new Error("locks denied");
+    error.name = "SecurityError";
+    installLockRequestFailure(error);
+    const state = makeState({
+      devices: [makeDeviceView()],
+      selectedItem: { kind: "host", endpointId: "host-1" },
+    });
+    const auth = state.auth;
+    const generation = currentSessionGeneration(state);
+    saveAuthSession(auth);
+    const { value: expired, errors } = await captureUnhandledRejections(async () => {
+      const result = expireCurrentAuth(state, generation, auth, () => {});
+      assert.equal(state.auth, null);
+      assert.equal(harness.elements.get("account-label").textContent, "登录账号");
+      assert.equal(harness.elements.get("account-logged-out").hidden, false);
+      assert.equal(harness.elements.get("account-logged-in").hidden, true);
+      assert.deepEqual(state.devices, []);
+      assert.ok(currentSessionGeneration(state) > generation);
+      return result;
+    });
+    assert.equal(expired, true);
+    assert.equal(errors.length, 0);
+    assert.equal(harness.storage.has(AUTH_SESSION_KEY), false);
+  });
+});
+
+test("R4 navigator.locks getter 异常时 401 与登录均安全降级", async () => {
+  const error = new Error("locks getter denied");
+  error.name = "SecurityError";
+  await withHarness(async (harness) => {
+    installLockGetterFailure(error);
+    const state = makeState({ devices: [makeDeviceView()] });
+    const auth = state.auth;
+    const generation = currentSessionGeneration(state);
+    saveAuthSession(auth);
+    const { value: expired, errors } = await captureUnhandledRejections(async () => {
+      const result = expireCurrentAuth(state, generation, auth, () => {});
+      assert.equal(state.auth, null);
+      assert.equal(harness.elements.get("account-label").textContent, "登录账号");
+      assert.equal(harness.elements.get("account-logged-out").hidden, false);
+      assert.equal(harness.elements.get("account-logged-in").hidden, true);
+      assert.deepEqual(state.devices, []);
+      return result;
+    });
+    assert.equal(expired, true);
+    assert.equal(errors.length, 0);
+    assert.equal(harness.storage.has(AUTH_SESSION_KEY), false);
+  });
+
+  await withHarness(async () => {
+    installLockGetterFailure(error);
+    let authenticated = 0;
+    let external = 0;
+    const { controller, elements } = createLockController(
+      "login",
+      makeAuthResponse("token-alice", "alice"),
+      {
+        onAuthenticated: () => { authenticated += 1; },
+        onExternalSessionChange: () => { external += 1; },
+      }
+    );
+    const { errors } = await captureUnhandledRejections(() =>
+      controller.submit({ preventDefault() {} })
+    );
+    assert.equal(errors.length, 0);
+    assert.equal(authenticated, 0);
+    assert.equal(external, 0);
+    assert.equal(elements.error.hidden, false);
+    assert.equal(
+      elements.error.textContent,
+      "登录成功，但浏览器无法保存登录状态，请检查站点存储权限或清理存储空间"
+    );
+    assert.equal(elements.serverUrl.disabled, false);
+    assert.equal(controller.authSubmitting, false);
   });
 });

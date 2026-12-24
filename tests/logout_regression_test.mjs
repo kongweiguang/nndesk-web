@@ -16,7 +16,9 @@ import {
 import { formatLogoutResultMessage, logoutCurrentAccount } from "../web/ui_console.js";
 import { advanceAuthGeneration, stopAccountSyncTimer } from "../web/ui_device_session.js";
 import {
-  createMemoryWebLocks, deferred, htmlResponse, jsonResponse, makeState, withFetch, withHarness,
+  captureUnhandledRejections, createMemoryWebLocks, deferred, htmlResponse,
+  installLockGetterFailure, installLockRequestFailure, jsonResponse, makeState,
+  withFetch, withHarness,
 } from "./support/account_session_harness.mjs";
 
 test("B2 localEndpointId 为空时先解析旧身份再轮换密钥并解绑", async () => {
@@ -341,6 +343,72 @@ test("R1.1 Web Locks 旧账号清理与新账号提交双向并发均保留新�
       assert.equal(reads, 2);
       assert.equal(loadAuthSession().token, "token-new");
       assert.equal(locks.maxActive, 1);
+    });
+  }
+});
+
+test("R4 锁异常时登出继续 DELETE/POST，并如实反馈本地清理成功或失败", async () => {
+  for (const scenario of [
+    { kind: "request", removeFails: false },
+    { kind: "request", removeFails: true },
+    { kind: "getter", removeFails: true },
+  ]) {
+    await withHarness(async (harness) => {
+      const error = new Error("storage or locks denied");
+      error.name = "SecurityError";
+      if (scenario.kind === "getter") installLockGetterFailure(error);
+      else installLockRequestFailure(error);
+      const state = makeState({ localEndpointId: "old-browser" });
+      saveAuthSession(state.auth);
+      const rawBefore = harness.storage.get(AUTH_SESSION_KEY);
+      if (scenario.removeFails) {
+        const originalRemove = globalThis.localStorage.removeItem;
+        globalThis.localStorage.removeItem = (key) => {
+          if (key === AUTH_SESSION_KEY) throw error;
+          return originalRemove(key);
+        };
+      }
+      const deleteStarted = deferred();
+      const deleteGate = deferred();
+      const calls = [];
+      const toasts = [];
+      const { value: result, errors } = await captureUnhandledRejections(() =>
+        withFetch((url, init) => {
+          calls.push(init.method);
+          if (init.method === "DELETE") {
+            deleteStarted.resolve();
+            return deleteGate.promise;
+          }
+          return Promise.resolve(jsonResponse({ status: "ok" }));
+        }, async () => {
+          const pending = logoutCurrentAccount(state, (message) => toasts.push(message));
+          // 不等待锁或网络：显式登出入口返回前，同步 UI 必须已经恢复。
+          assert.equal(state.auth, null);
+          assert.equal(harness.elements.get("account-label").textContent, "登录账号");
+          assert.equal(harness.elements.get("account-logged-out").hidden, false);
+          assert.equal(harness.elements.get("account-logged-in").hidden, true);
+          await deleteStarted.promise;
+          deleteGate.resolve(jsonResponse({ status: "ok" }));
+          return pending;
+        })
+      );
+
+      assert.equal(errors.length, 0);
+      assert.deepEqual(calls, ["DELETE", "POST"]);
+      assert.equal(result.unbindStatus, "unbound");
+      assert.equal(result.logoutStatus, "revoked");
+      if (scenario.removeFails) {
+        assert.equal(result.localCleared, false);
+        assert.equal(result.localClearError, error);
+        assert.equal(harness.storage.get(AUTH_SESSION_KEY), rawBefore);
+        assert.match(toasts.at(-1), /本地登录状态可能未完全清除/);
+        assert.match(toasts.at(-1), /服务器设备解绑已完成，账号吊销已完成/);
+      } else {
+        assert.equal(result.localCleared, true);
+        assert.equal(result.localClearError, null);
+        assert.equal(harness.storage.has(AUTH_SESSION_KEY), false);
+        assert.equal(toasts.at(-1), "已退出登录并解绑当前浏览器");
+      }
     });
   }
 });

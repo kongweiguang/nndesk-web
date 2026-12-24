@@ -161,6 +161,21 @@ export function renderRecentChips() {
 export function formatLogoutResultMessage(result) {
   const unbindStatus = result?.unbindStatus || "skipped";
   const logoutStatus = result?.logoutStatus || "skipped";
+  if (result?.localCleared === false) {
+    const unbindText =
+      unbindStatus === "unbound"
+        ? "服务器设备解绑已完成"
+        : unbindStatus === "failed"
+          ? "服务器设备解绑未完成"
+          : "未执行服务器设备解绑";
+    const logoutText =
+      logoutStatus === "revoked"
+        ? "账号吊销已完成"
+        : logoutStatus === "failed"
+          ? "账号吊销未确认"
+          : "未执行账号吊销";
+    return `本地登录状态可能未完全清除，请检查浏览器存储权限；${unbindText}，${logoutText}`;
+  }
   if (unbindStatus === "unbound") {
     return logoutStatus === "revoked"
       ? "已退出登录并解绑当前浏览器"
@@ -448,8 +463,15 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
   $("btn-sync-devices").onclick = () =>
     withButtonBusy($("btn-sync-devices"), "刷新中...", () => syncAccountAndDevices(state, showToast, false));
 
-  $("btn-acc-logout").onclick = () =>
-    logoutCurrentAccount(state, showToast, { resolveEndpointId: resolveCurrentBrowserEndpoint });
+  $("btn-acc-logout").onclick = () => {
+    void logoutCurrentAccount(state, showToast, {
+      resolveEndpointId: resolveCurrentBrowserEndpoint,
+    }).catch((err) => {
+      showToast(
+        `退出登录处理异常：${err?.message || err}；本地登录状态可能未完全清除，请检查浏览器存储权限`
+      );
+    });
+  };
 
   const selectedHost = () => {
     if (state.selectedItem?.kind !== "host") return null;

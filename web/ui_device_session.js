@@ -221,12 +221,22 @@ export function expireCurrentAuth(state, expectedGeneration, expiredAuth, showTo
 
   state.auth = null;
   const serverUrl = expiredAuth?.serverUrl || state.settings?.serverUrl || "";
-  // UI 必须同步恢复；有锁时仅持久化清理异步排队，绝不把设备同步或网络请求放进锁内。
-  if (typeof navigator !== "undefined" && typeof navigator.locks?.request === "function") {
-    void clearAuthSessionIfMatchingLocked(serverUrl, expiredAuth?.token);
-  } else {
-    clearAuthSessionIfMatching(serverUrl, expiredAuth?.token);
+  // 能力探测本身也可能抛 SecurityError；任何清理异常都不得阻断同步 UI 恢复。
+  let locksAvailable = false;
+  try {
+    locksAvailable =
+      typeof navigator !== "undefined" &&
+      typeof navigator.locks?.request === "function";
+  } catch {
+    locksAvailable = true;
   }
+  try {
+    if (locksAvailable) {
+      void clearAuthSessionIfMatchingLocked(serverUrl, expiredAuth?.token).catch(() => {});
+    } else {
+      clearAuthSessionIfMatching(serverUrl, expiredAuth?.token);
+    }
+  } catch {}
   advanceAuthGeneration(state);
   restoreLoggedOutSession(state);
   if (typeof showToast === "function") showToast("登录已过期，请重新登录");

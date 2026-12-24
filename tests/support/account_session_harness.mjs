@@ -67,6 +67,38 @@ export function createMemoryWebLocks({ onRequest = null } = {}) {
   };
 }
 
+/** 注入 locks.request rejected Promise，模拟锁获取被浏览器安全策略拒绝。 */
+export function installLockRequestFailure(error) {
+  Object.defineProperty(globalThis.navigator, "locks", {
+    configurable: true,
+    value: { request: () => Promise.reject(error) },
+  });
+}
+
+/** 注入 navigator.locks getter 异常，模拟受限浏览器连能力探测都无法完成。 */
+export function installLockGetterFailure(error) {
+  Object.defineProperty(globalThis.navigator, "locks", {
+    configurable: true,
+    get() {
+      throw error;
+    },
+  });
+}
+
+/** 执行异步场景并收集 unhandledRejection，setImmediate 后再返回，确保后台拒绝不会漏检。 */
+export async function captureUnhandledRejections(run) {
+  const errors = [];
+  const listener = (error) => errors.push(error);
+  process.on("unhandledRejection", listener);
+  try {
+    const value = await run();
+    await new Promise((resolve) => setImmediate(resolve));
+    return { value, errors };
+  } finally {
+    process.off("unhandledRejection", listener);
+  }
+}
+
 /** 构造最小 JSON Response 替身。 */
 export function jsonResponse(body, status = 200) {
   return {
