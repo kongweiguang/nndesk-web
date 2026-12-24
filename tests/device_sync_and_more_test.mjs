@@ -329,8 +329,14 @@ function makeHost(overrides = {}) {
     os: "windows",
     role: "host",
     favorite: false,
+    wol_mac: null,
+    wol_broadcast: null,
+    wol_port: null,
+    host_endpoint_id: null,
+    client_kind: null,
     online: true,
     relay_url: "https://desk.example/relay",
+    direct_addrs: [],
     last_seen_at: "2025-03-04T05:06:07Z",
     ...overrides,
   };
@@ -340,7 +346,7 @@ test("patchDevice 严格保留 WoL 三态编码且 deleteDevice 对任意非 2xx
   let request = null;
   await withFetch(async (url, init) => {
     request = { url, init };
-    return jsonResponse({ endpoint_id: "e/1", name: "ok" });
+    return jsonResponse(makeHost({ endpoint_id: "e/1", name: "ok" }));
   }, async () => {
     const result = await patchDevice(
       "https://desk.example/",
@@ -452,7 +458,7 @@ test("主机变更函数严格服务端优先且失败不改本地状态", async
     assert.equal(state.devices.length, 1);
     assert.equal(state.devices[0].name, "工作室主机");
     assert.equal(state.devices[0].favorite, false);
-    assert.equal(state.devices[0].wol_mac, undefined);
+    assert.equal(state.devices[0].wol_mac, null);
     assert.equal(state.mutationVersion, originalVersion);
   }
   await withFetch(async () =>
@@ -538,7 +544,7 @@ test("并发收藏与重命名按提交顺序串行执行且不回滚新名称",
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(requests.length, 1);
     assert.deepEqual(requests[0].body, { favorite: true });
-    resolveFavorite(jsonResponse({ endpoint_id: "host-1", name: "old", favorite: true }));
+    resolveFavorite(jsonResponse(makeHost({ name: "old", favorite: true })));
     await Promise.all([favoritePromise, renamePromise]);
   });
   assert.deepEqual(requests.map((request) => request.kind), ["favorite", "rename"]);
@@ -823,7 +829,9 @@ test("renameLocalBrowserDevice 登录时先 PATCH 并保存权威名称，未登
       if (init.method === "PATCH") {
         patchUrl = url;
         patchBody = JSON.parse(init.body);
-        return jsonResponse({ endpoint_id: "local-ep", name: "服务端定名" });
+        return jsonResponse(
+          makeHost({ endpoint_id: "local-ep", name: "服务端定名", role: "controller", client_kind: "web" })
+        );
       }
       throw new Error("unexpected request");
     }, async () => {
@@ -892,7 +900,9 @@ test("迟到心跳响应不覆盖已提交的本机浏览器新名称", async ()
         }
         if (url.endsWith("/api/v1/devices/local-ep") && init.method === "PATCH") {
           return Promise.resolve(
-            jsonResponse({ endpoint_id: "local-ep", name: "Browser2", role: "controller", client_kind: "web" })
+            jsonResponse(
+              makeHost({ endpoint_id: "local-ep", name: "Browser2", role: "controller", client_kind: "web" })
+            )
           );
         }
         if (url.includes("/api/v1/devices?include_controllers=true")) {
@@ -931,7 +941,14 @@ test("已登录且本机 EndpointId 未初始化时先解析 WASM 身份再 PATC
       await withWasmIdentityBehavior({ identity: { endpoint_id: "resolved-local-id" } }, async () => {
         await withFetch(async (url, init) => {
           requests.push({ url, method: init.method, body: JSON.parse(init.body) });
-          return jsonResponse({ endpoint_id: "resolved-local-id", name: "服务端定名" });
+          return jsonResponse(
+            makeHost({
+              endpoint_id: "resolved-local-id",
+              name: "服务端定名",
+              role: "controller",
+              client_kind: "web",
+            })
+          );
         }, async () => {
           const saved = await renameLocalBrowserDevice(state, " 新本机名 ");
           assert.equal(saved, "服务端定名");

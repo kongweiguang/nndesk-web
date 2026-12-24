@@ -2,8 +2,21 @@
 // nnDesk Server `/api/v1/*` 账号与设备目录客户端：支持同源自动发现、账号登录注册、
 // 浏览器主控节点注册（以 `role = "controller"` 写入同账号免 PIN 信任白名单）与在线心跳。
 
+import { apiFetch, normalizeDeviceRecord } from "./api_http.js";
+import { normalizeServerBase, saveAuthSession } from "./api_session.js";
+
+// 保持既有 api.js 导出面不变，具体实现按存储、HTTP 和登出职责拆分，避免循环依赖。
+export {
+  AUTH_SESSION_KEY,
+  clearAuthSessionIfMatching,
+  loadAuthSession,
+  normalizeServerBase,
+  saveAuthSession,
+} from "./api_session.js";
+export { createApiAbortError, deleteDevice, patchDevice } from "./api_http.js";
+export { logoutAccount } from "./api_logout.js";
+
 const SERVER_CFG_KEY = "nndesk_web_server_cfg_v1";
-const AUTH_SESSION_KEY = "nndesk_web_auth_session_v1";
 
 /**
  * 读取已保存的自建服务器与自定义 ICE/中继配置；未显式填写时自动采用当前同源地址。
@@ -37,37 +50,6 @@ export function saveServerSettings(patch) {
     localStorage.setItem(SERVER_CFG_KEY, JSON.stringify(next));
   } catch {}
   return next;
-}
-
-/**
- * 读取已登录的账号 Bearer Token 会话。
- */
-export function loadAuthSession() {
-  try {
-    const raw = localStorage.getItem(AUTH_SESSION_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * 保存或清除账号 Bearer Token 会话。
- */
-export function saveAuthSession(session) {
-  try {
-    if (session) localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(session));
-    else localStorage.removeItem(AUTH_SESSION_KEY);
-  } catch {}
-}
-
-/**
- * 规范化后端基准 URL（去除末尾斜杠）；为空时回退当前页面 `location.origin`。
- */
-export function normalizeServerBase(rawUrl) {
-  const trimmed = String(rawUrl || "").trim().replace(/\/+$/, "");
-  if (trimmed) return trimmed;
-  return typeof window !== "undefined" ? window.location.origin : "";
 }
 
 /**
@@ -238,151 +220,6 @@ export function normalizeRegistrationMode(raw) {
   return "unknown";
 }
 
-const DEFAULT_API_TIMEOUT_MS = 15_000;
-
-/**
- * 构造可识别的取消错误，确保会话切换/主动取消与超时、HTTP 错误可区分。
- */
-export function createApiAbortError(reason, message = "请求已取消") {
-  const detail =
-    typeof reason === "string" && reason
-      ? reason
-      : reason instanceof Error && reason.name === "AbortError" && reason.message
-        ? reason.message
-        : message;
-  const err = new Error(detail);
-  err.name = "AbortError";
-  err.code = "aborted";
-  err.aborted = true;
-  if (reason !== undefined) err.cause = reason;
-  return err;
-}
-
-/**
- * 组合调用方取消信号与默认超时控制器，并保留调用方取消与超时的语义差异。
- */
-function createApiAbortContext(signal, timeoutMs) {
-  const controller = new AbortController();
-  let timedOut = false;
-  let timer = null;
-  const onAbort = () => {
-    try {
-      controller.abort(signal?.reason);
-    } catch {
-      try {
-        controller.abort();
-      } catch {}
-    }
-  };
-  if (signal) {
-    if (signal.aborted) onAbort();
-    else signal.addEventListener?.("abort", onAbort, { once: true });
-  }
-  if (!controller.signal.aborted && Number.isFinite(timeoutMs) && timeoutMs > 0) {
-    timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        controller.abort(new Error(`请求超时（${timeoutMs} ms）`));
-      } catch {
-        try {
-          controller.abort();
-        } catch {}
-      }
-    }, timeoutMs);
-    timer?.unref?.();
-  }
-  return {
-    signal: controller.signal,
-    didTimeout: () => timedOut,
-    cleanup: () => {
-      if (timer !== null) clearTimeout(timer);
-      signal?.removeEventListener?.("abort", onAbort);
-    },
-  };
-}
-
-/**
- * 统一 HTTP JSON 请求封装，解析服务端结构化中文错误信息。
- * 保留 `status`、`code`、`retryAfterSec` 等字段供调用方做策略分支与内联提示，
- * 同时兼容旧服务端嵌套 `error.message` 与纯字符串 `error` 两种响应结构；
- * 每次请求均组合外部取消信号与默认超时，旧账号慢请求不会无限占用会话。
- */
-async function apiFetch(
-  baseUrl,
-  path,
-  { method = "GET", token = "", body = null, signal = null, timeoutMs = DEFAULT_API_TIMEOUT_MS } = {}
-) {
-  const base = normalizeServerBase(baseUrl);
-  const headers = { Accept: "application/json" };
-  if (body !== null) headers["Content-Type"] = "application/json";
-  if (token) headers.Authorization = `Bearer ${token}`;
-
-  const abortContext = createApiAbortContext(signal, timeoutMs);
-  try {
-    if (signal?.aborted) throw createApiAbortError(signal.reason);
-    const resp = await fetch(`${base}${path}`, {
-      method,
-      headers,
-      body: body !== null ? JSON.stringify(body) : undefined,
-      signal: abortContext.signal,
-    });
-    const data = await resp.json().catch((err) => {
-      if (abortContext.signal.aborted) throw err;
-      return {};
-    });
-    if (abortContext.signal.aborted) {
-      if (abortContext.didTimeout()) throw abortContext.signal.reason;
-      throw createApiAbortError(signal?.reason);
-    }
-    if (!resp.ok) {
-      const errorObj = typeof data?.error === "object" && data.error ? data.error : null;
-      const msg =
-        errorObj?.message ||
-        data?.message ||
-        (typeof data?.error === "string" ? data.error : "") ||
-        `请求失败（HTTP ${resp.status}）`;
-      const rawCode = errorObj?.code || data?.code || "";
-      const retryHeader =
-        typeof resp.headers?.get === "function"
-          ? resp.headers.get("Retry-After") ?? resp.headers.get("retry-after")
-          : null;
-      const retryFromHeader = Number.parseInt(String(retryHeader ?? ""), 10);
-      const retryFromBody = Number(
-        errorObj?.retry_after_secs ?? data?.retry_after_secs ?? data?.retryAfterSec ?? NaN
-      );
-      const retryAfterSec =
-        Number.isFinite(retryFromHeader) && retryFromHeader >= 0
-          ? retryFromHeader
-          : Number.isFinite(retryFromBody) && retryFromBody >= 0
-            ? retryFromBody
-            : undefined;
-      const err = new Error(msg);
-      err.status = resp.status;
-      err.code = typeof rawCode === "string" ? rawCode : "";
-      err.retryAfterSec = retryAfterSec;
-      throw err;
-    }
-    return data;
-  } catch (err) {
-    if (abortContext.didTimeout()) {
-      const timeoutErr = new Error(`请求超时（${timeoutMs} ms）`);
-      timeoutErr.name = "TimeoutError";
-      timeoutErr.code = "timeout";
-      timeoutErr.status = 0;
-      timeoutErr.timeout = true;
-      throw timeoutErr;
-    }
-    if (signal?.aborted) throw createApiAbortError(signal.reason || err?.message);
-    if (err?.name === "AbortError") {
-      err.aborted = true;
-      if (!err.code) err.code = "aborted";
-    }
-    throw err;
-  } finally {
-    abortContext.cleanup();
-  }
-}
-
 /**
  * 探测服务器健康状态（`/api/v1/health`），返回延迟毫秒与中继/版本信息。
  * 仅做纯读取与字段归一化，绝不改写本地中继偏好或当前登录 Token，
@@ -436,27 +273,6 @@ export async function registerAccount(baseUrl, username, password, inviteCode = 
 }
 
 /**
- * 退出登录：先清理本地会话与可选浏览器密钥，再从服务端解绑主控节点并吊销 Bearer Token；
- * 本地清理不留在网络请求的 finally 中，避免迟到的旧登出删除新账号会话。
- */
-export async function logoutAccount(baseUrl, token, endpointId = "", { rotateIdentity = true } = {}) {
-  // 本地会话/身份清理先完成，避免网络等待期间的新账号被旧登出 finally 覆盖。
-  saveAuthSession(null);
-  if (rotateIdentity) {
-    try {
-      localStorage.removeItem("nndesk_web_ed25519_sk_v1");
-    } catch {}
-  }
-  if (token && endpointId) {
-    await apiFetch(baseUrl, `/api/v1/devices/${encodeURIComponent(endpointId)}`, {
-      method: "DELETE",
-      token,
-    }).catch(() => {});
-  }
-  if (token) await apiFetch(baseUrl, "/api/v1/auth/logout", { method: "POST", token });
-}
-
-/**
  * 严格拉取当前账号下的完整设备快照（包含 controller 节点）。
  */
 export async function fetchAccountDevices(baseUrl, token, { signal } = {}) {
@@ -471,53 +287,6 @@ export {
   formatLocalTimestamp,
   projectAccountDevices,
 } from "./device_projection.js";
-
-/**
- * 仅接受带合法 endpoint_id 的服务端设备记录；旧版纯状态响应统一回退 null，调用方用可选链读取。
- */
-function normalizeDeviceRecord(data) {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
-  const endpointId = typeof data.endpoint_id === "string" ? data.endpoint_id.trim() : "";
-  return endpointId ? data : null;
-}
-
-/**
- * 局部修改账号下指定设备（`PATCH /api/v1/devices/{endpoint_id}`）。
- *
- * 三态编码约定：`undefined` 字段省略（保持服务端原值），`null` 显式下发以清除 WoL 字段，
- * 其他值原样下发。请求携带当前会话信号与默认超时，避免旧账号慢请求长期挂起。
- */
-export async function patchDevice(baseUrl, token, endpointId, patch, { signal } = {}) {
-  const id = String(endpointId ?? "").trim();
-  if (!id) throw new Error("缺少设备 EndpointId");
-  const body = {};
-  if (patch && typeof patch === "object") {
-    for (const [key, value] of Object.entries(patch)) {
-      if (value !== undefined) body[key] = value;
-    }
-  }
-  return apiFetch(baseUrl, `/api/v1/devices/${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    token,
-    body,
-    signal,
-  });
-}
-
-/**
- * 删除当前账号下的指定设备（`DELETE /api/v1/devices/{endpoint_id}`）。
- *
- * 与登出时的幂等解绑不同：任何非 2xx（含 404）都向上抛出，确保界面不会把未实际删除的设备移出列表。
- */
-export async function deleteDevice(baseUrl, token, endpointId, { signal } = {}) {
-  const id = String(endpointId ?? "").trim();
-  if (!id) throw new Error("缺少设备 EndpointId");
-  return apiFetch(baseUrl, `/api/v1/devices/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-    token,
-    signal,
-  });
-}
 
 /**
  * 将当前浏览器持久化 Ed25519 节点注册为同账号 `controller`（使同账号受控主机自动信任免密直连）。

@@ -477,6 +477,8 @@ export class AccountAuthController {
       }
 
       if (!this.isCurrentSubmission(gen, mode, serverUrl)) return;
+      // 认证成功即清除秘密草稿，后续同步耗时或失败都不再让密码滞留在隐藏表单中。
+      if (this.el.password) this.el.password.value = "";
       if (mode) this.clearInviteDraft();
       this.clearCurrentCooldown();
       this.clearError();
@@ -496,12 +498,25 @@ export class AccountAuthController {
     }
   }
 
-  /** 释放探测与倒计时定时器，并使所有尚未返回的异步结果失效。 */
-  destroy() {
-    this.invalidatePolicyProbe();
-    this.clearAllCooldowns();
+  /**
+   * 会话退出/过期/跨标签页切换时重置表单；递增提交代次可阻止旧登录 POST 迟到后重新打开已登录 UI。
+   * 用户名与服务器偏好保留以便重新登录，密码、邀请码草稿和内联错误必须清空。
+   */
+  resetForSession() {
     this.authSubmitGen += 1;
     this.authSubmitting = false;
+    this.invalidatePolicyProbe();
+    this.clearError();
+    this.clearInviteDraft();
+    if (this.el.password) this.el.password.value = "";
+    this.applyPolicy(this.state.registerPolicy);
+    this.renderMode();
+  }
+
+  /** 释放探测与倒计时定时器，并使所有尚未返回的异步结果失效。 */
+  destroy() {
+    this.resetForSession();
+    this.clearAllCooldowns();
   }
 }
 

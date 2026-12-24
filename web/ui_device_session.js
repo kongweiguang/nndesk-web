@@ -1,8 +1,8 @@
 // @author kongweiguang
 // 账号会话代次、变更版本与请求取消控制：保证旧账号或过期列表响应无法覆盖当前状态。
 
-import { saveAuthSession } from "./api.js";
-import { clearAccountDeviceSnapshot } from "./ui_devices.js";
+import { clearAuthSessionIfMatching } from "./api.js";
+import { clearAccountDeviceSnapshot, switchConsoleView } from "./ui_devices.js";
 
 const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
 
@@ -156,27 +156,73 @@ export function isSessionRequestCurrent(state, generation, auth) {
   );
 }
 
+/** 统一渲染顶栏账号状态与登录/已登录卡片，供初始化、认证成功、登出和跨标签页同步复用。 */
+export function renderAccountSession(state) {
+  const auth = state?.auth;
+  const loggedIn = Boolean(auth?.token);
+  const label = $("account-label");
+  if (label) label.textContent = loggedIn ? auth.user?.username || "已登录" : "登录账号";
+  const dot = $("account-dot");
+  if (dot) dot.className = loggedIn ? "dot online" : "dot";
+  const loggedOut = $("account-logged-out");
+  if (loggedOut) loggedOut.hidden = loggedIn;
+  const loggedInCard = $("account-logged-in");
+  if (loggedInCard) loggedInCard.hidden = !loggedIn;
+  const userTitle = $("acc-user-title");
+  if (userTitle) userTitle.textContent = loggedIn ? `账号：${auth.user?.username || ""}` : "";
+  const userMeta = $("acc-user-meta");
+  if (userMeta) userMeta.textContent = loggedIn ? `服务器：${auth.serverUrl || ""}` : "";
+}
+
+/** 注册当前 state 的会话 UI 清理钩子，避免会话模块反向耦合具体表单与弹层闭包。 */
+export function registerAccountSessionResetHandler(state, handler) {
+  if (!state.accountSessionResetHandlers) state.accountSessionResetHandlers = new Set();
+  state.accountSessionResetHandlers.add(handler);
+  return () => state.accountSessionResetHandlers?.delete(handler);
+}
+
 /**
- * 让确认过期的当前会话立即退出：代次与令牌双重核验隔离迟到 401，并清空账号设备快照。
+ * 清空账号快照并执行同一会话 UI 重置；调用方负责先切换 auth、递增代次和中止旧请求。
+ * clearLocalIdentity 仅在登出/过期/跨标签页切换时清除，认证成功续用当前浏览器身份。
+ */
+export function resetAccountSessionUi(
+  state,
+  { clearLocalIdentity = false, resetAuthForm = true } = {}
+) {
+  if (clearLocalIdentity) {
+    state.localEndpointId = "";
+    const display = $("local-ep-display");
+    if (display) display.value = "";
+  }
+  renderAccountSession(state);
+  clearAccountDeviceSnapshot(state);
+  const options = { resetAuthForm };
+  for (const handler of [...(state.accountSessionResetHandlers || [])]) {
+    handler(state, options);
+  }
+}
+
+/** 登出、401 过期和跨标签页退出共同恢复登录视图，同步清理表单、设备列表与全部管理弹层。 */
+export function restoreLoggedOutSession(state) {
+  resetAccountSessionUi(state, { clearLocalIdentity: true, resetAuthForm: true });
+  switchConsoleView(state, "account");
+}
+
+/**
+ * 让确认过期的当前会话立即退出：代次与令牌双重核验隔离迟到 401，
+ * 持久化清理仅命中旧会话，避免旧页 401 删除其他标签页的新账号。
  */
 export function expireCurrentAuth(state, expectedGeneration, expiredAuth, showToast) {
   if (!isCurrentAuthGeneration(state, expectedGeneration)) return false;
   if (state.auth?.token !== expiredAuth?.token) return false;
 
-  stopAccountSyncTimer(state);
   state.auth = null;
-  saveAuthSession(null);
-  const expiryGeneration = advanceAuthGeneration(state);
-  if (!isCurrentAuthGeneration(state, expiryGeneration)) return false;
-  clearAccountDeviceSnapshot(state);
-  const label = $("account-label");
-  if (label) label.textContent = "登录账号";
-  const dot = $("account-dot");
-  if (dot) dot.className = "dot";
-  const loggedOut = $("account-logged-out");
-  if (loggedOut) loggedOut.hidden = false;
-  const loggedIn = $("account-logged-in");
-  if (loggedIn) loggedIn.hidden = true;
+  clearAuthSessionIfMatching(
+    expiredAuth?.serverUrl || state.settings?.serverUrl || "",
+    expiredAuth?.token
+  );
+  advanceAuthGeneration(state);
+  restoreLoggedOutSession(state);
   if (typeof showToast === "function") showToast("登录已过期，请重新登录");
   return true;
 }

@@ -2,22 +2,35 @@
 // 主控制台事件模块：快速连接、账号认证、主题与网络偏好操作。
 // 设备同步、分型选择与只读主控端列表由 `ui_devices.js` 集中维护。
 
-import { loadAuthSession, logoutAccount, probeServerHealth, saveAuthSession, saveServerSettings } from "./api.js";
+import {
+  AUTH_SESSION_KEY,
+  loadAuthSession,
+  logoutAccount,
+  normalizeServerBase,
+  probeServerHealth,
+  saveServerSettings,
+} from "./api.js";
 import { AccountAuthController } from "./auth_form.js";
 import { ensureWasmLoaded } from "./transport.js";
 import { copyTextSafely } from "./ui_icons.js";
 import {
-  clearAccountDeviceSnapshot,
   localBrowserDisplayName,
   renderDevices,
   selectedMoreDevice,
   switchConsoleView,
 } from "./ui_devices.js";
-import { wireDeviceManagementEvents } from "./ui_device_manage.js";
+import {
+  resetDeviceManagementState,
+  wireDeviceManagementEvents,
+} from "./ui_device_manage.js";
+import {
+  registerAccountSessionResetHandler,
+  resetAccountSessionUi,
+  restoreLoggedOutSession,
+} from "./ui_device_session.js";
 import {
   advanceAuthGeneration,
   isCurrentAuthGeneration,
-  stopAccountSyncTimer,
   syncAccountAndDevices,
 } from "./ui_device_sync.js";
 
@@ -32,12 +45,19 @@ export {
   isCurrentAuthGeneration,
   stopAccountSyncTimer,
   syncAccountAndDevices,
+} from "./ui_device_sync.js";
+export {
   configureHostWol,
   deleteHostDevice,
   renameHostDevice,
   renameLocalBrowserDevice,
   toggleFavoriteHostDevice,
-} from "./ui_device_sync.js";
+} from "./ui_device_mutations.js";
+export {
+  renderAccountSession,
+  resetAccountSessionUi,
+  restoreLoggedOutSession,
+} from "./ui_device_session.js";
 
 const RECENT_KEY = "nndesk_web_recent_v1";
 const $ = (id) => document.getElementById(id);
@@ -137,6 +157,117 @@ export function renderRecentChips() {
   }
 }
 
+/** 按真实的设备解绑与账号吊销结果生成中文反馈，绝不把 skipped/failed 包装成解绑成功。 */
+export function formatLogoutResultMessage(result) {
+  const unbindStatus = result?.unbindStatus || "skipped";
+  const logoutStatus = result?.logoutStatus || "skipped";
+  if (unbindStatus === "unbound") {
+    return logoutStatus === "revoked"
+      ? "已退出登录并解绑当前浏览器"
+      : "已退出登录并解绑当前浏览器，但服务器账号吊销未确认";
+  }
+  if (unbindStatus === "failed") {
+    return logoutStatus === "revoked"
+      ? "本机已退出，但服务器设备解绑未完成（可稍后在其他端手动移除）"
+      : "本机已退出，但服务器设备解绑和账号吊销均未完成";
+  }
+  if (logoutStatus === "revoked") {
+    return "已退出登录（当前浏览器身份尚未就绪，未执行设备解绑）";
+  }
+  if (logoutStatus === "skipped") return "已退出登录（未执行服务器设备解绑与账号吊销）";
+  return "本机已退出（未执行设备解绑），服务器账号吊销也未完成";
+}
+
+/** 登出时只读取旧浏览器身份，不回写已清空的 state，避免异步解析重新污染登录界面。 */
+async function resolveCurrentBrowserEndpoint() {
+  const wasm = await ensureWasmLoaded();
+  const identity = wasm.get_or_create_browser_identity();
+  return String(identity?.endpoint_id || "").trim();
+}
+
+/**
+ * 显式登出的统一入口：先清空 auth、递增代次中止请求并同步恢复登录 UI，再等待身份解析或网络。
+ * 旧登出完成时若会话代次已变化，不再展示可能误导新账号的 Toast。
+ */
+export async function logoutCurrentAccount(
+  state,
+  showToast,
+  { resolveEndpointId = resolveCurrentBrowserEndpoint } = {}
+) {
+  const expiredAuth = state.auth;
+  const endpointId = String(state.localEndpointId || "").trim();
+  state.auth = null;
+  const generation = advanceAuthGeneration(state);
+  restoreLoggedOutSession(state);
+
+  const result = await logoutAccount(
+    expiredAuth?.serverUrl || state.settings?.serverUrl || "",
+    expiredAuth?.token || "",
+    endpointId,
+    { rotateIdentity: true, resolveEndpointId }
+  );
+  if (!isCurrentAuthGeneration(state, generation) || state.auth?.token) return result;
+  if (typeof showToast === "function") showToast(formatLogoutResultMessage(result));
+  return result;
+}
+
+/**
+ * 同步其他标签页最新认证存储：先比较旧/新会话，再递增本页代次、中止请求并重置 UI。
+ * 新账号会立即重新同步；存储清空则复用统一登出恢复路径，且此函数不反向改写 localStorage。
+ */
+export async function handleAuthStorageChange(state, event, showToast) {
+  if (event?.key !== AUTH_SESSION_KEY && event?.key !== null) return false;
+  const previousAuth = state.auth;
+  const stored = loadAuthSession();
+  const nextAuth = stored?.token ? stored : null;
+  const sameSession =
+    Boolean(previousAuth?.token) === Boolean(nextAuth?.token) &&
+    (!nextAuth ||
+      (previousAuth?.token === nextAuth.token &&
+        normalizeServerBase(previousAuth?.serverUrl) === normalizeServerBase(nextAuth.serverUrl)));
+  if (sameSession) return false;
+
+  state.auth = nextAuth;
+  const generation = advanceAuthGeneration(state);
+  if (nextAuth) {
+    resetAccountSessionUi(state, { clearLocalIdentity: true, resetAuthForm: true });
+  } else {
+    restoreLoggedOutSession(state);
+  }
+
+  if (!nextAuth) {
+    if (typeof showToast === "function") {
+      showToast("登录状态已在其他标签页清除，请重新登录");
+    }
+    return true;
+  }
+
+  if (typeof showToast === "function") showToast("其他标签页已切换账号，正在同步设备…");
+  await syncAccountAndDevices(state, showToast, true, { expectedGeneration: generation });
+  if (isCurrentAuthGeneration(state, generation) && state.auth?.token === nextAuth.token) {
+    switchConsoleView(state, state.devices.length ? "devices" : "assist");
+    renderDevices(state);
+  }
+  return true;
+}
+
+/** 注册跨标签页认证存储监听，返回解绑函数；事件处理 Promise 统一捕获，避免后台 unhandled rejection。 */
+export function wireAuthStorageEvents(state, showToast) {
+  if (typeof window === "undefined" || typeof window.addEventListener !== "function") {
+    return () => {};
+  }
+  const listener = (event) => {
+    if (event.key !== AUTH_SESSION_KEY && event.key !== null) return Promise.resolve(false);
+    return handleAuthStorageChange(state, event, showToast).catch((err) => {
+      if (typeof showToast === "function") {
+        showToast(`跨标签页会话同步失败：${err?.message || err}`);
+      }
+      return false;
+    });
+  };
+  window.addEventListener("storage", listener);
+  return () => window.removeEventListener?.("storage", listener);
+}
 
 /**
  * 绑定主控制台事件与协助口令智能拆分；自动拆填的分享 PIN 保留显式来源，手工编辑后立即失效。
@@ -284,11 +415,11 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
     },
     onAuthenticated: async () => {
       state.auth = loadAuthSession();
-      stopAccountSyncTimer(state);
       const generation = advanceAuthGeneration(state);
-      clearAccountDeviceSnapshot(state);
-      await syncAccountAndDevices(state, showToast, false);
-      if (!isCurrentAuthGeneration(state, generation)) return;
+      // 密码已由 AuthController 在成功处清空；此处统一清理旧账号设备与管理弹层后再同步。
+      resetAccountSessionUi(state, { clearLocalIdentity: false, resetAuthForm: false });
+      await syncAccountAndDevices(state, showToast, false, { expectedGeneration: generation });
+      if (!isCurrentAuthGeneration(state, generation) || !state.auth?.token) return;
       switchConsoleView(state, state.devices.length ? "devices" : "assist");
       renderDevices(state);
     },
@@ -307,27 +438,8 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
   $("btn-sync-devices").onclick = () =>
     withButtonBusy($("btn-sync-devices"), "刷新中...", () => syncAccountAndDevices(state, showToast, false));
 
-  $("btn-acc-logout").onclick = async () => {
-    const expiredAuth = state.auth;
-    const endpointId = state.localEndpointId || "";
-    stopAccountSyncTimer(state);
-    state.auth = null;
-    const generation = advanceAuthGeneration(state);
-    saveAuthSession(null);
-    state.localEndpointId = "";
-    if ($("local-ep-display")) $("local-ep-display").value = "";
-    clearAccountDeviceSnapshot(state);
-    try {
-      await logoutAccount(expiredAuth?.serverUrl, expiredAuth?.token, endpointId, { rotateIdentity: true });
-    } catch (err) {
-      if (isCurrentAuthGeneration(state, generation)) {
-        showToast(`本机已退出登录，服务器解绑未完成：${err?.message || err}`);
-      }
-      return;
-    }
-    if (!isCurrentAuthGeneration(state, generation)) return;
-    showToast("已退出登录并解绑当前浏览器信任凭据");
-  };
+  $("btn-acc-logout").onclick = () =>
+    logoutCurrentAccount(state, showToast, { resolveEndpointId: resolveCurrentBrowserEndpoint });
 
   const selectedHost = () => {
     if (state.selectedItem?.kind !== "host") return null;
@@ -363,4 +475,12 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
   };
 
   wireDeviceManagementEvents({ state, showToast, selectedHost });
+  registerAccountSessionResetHandler(state, (_state, { resetAuthForm }) => {
+    if (resetAuthForm) authController.resetForSession();
+  });
+  registerAccountSessionResetHandler(state, () => resetDeviceManagementState());
+  // 初始化复用同一渲染/重置契约，但不强行切换用户当前所在的主视图。
+  resetAccountSessionUi(state);
+
+  wireAuthStorageEvents(state, showToast);
 }

@@ -10,6 +10,7 @@ import {
   renderDevices,
   setSelectedItem,
 } from "./ui_devices.js";
+import { syncAccountAndDevices } from "./ui_device_sync.js";
 import {
   bumpMutationVersion,
   createAbortError,
@@ -89,7 +90,28 @@ function commitHostUpdate(state, endpointId, updater) {
 }
 
 /**
- * 统一执行服务端优先变更：请求成功且会话未切换才提交；401 清理会话，其余错误原样抛出。
+ * 统一处理写入失败：401 走会话过期清理；契约无法确认时保留快照、提示并强制重新同步核实。
+ * 重同步使用 quiet 模式，避免“同步成功”Toast 覆盖真正需要用户关注的未确认警告。
+ */
+async function handleMutationFailure(state, authContext, err, options) {
+  const { auth, generation } = authContext;
+  if (!isCurrentAuthGeneration(state, generation)) return;
+  if (isUnauthorizedError(err)) {
+    expireCurrentAuth(state, generation, auth, options.showToast);
+    return;
+  }
+  if (!err?.unconfirmed || !isSessionRequestCurrent(state, generation, auth)) return;
+  if (typeof options.showToast === "function") {
+    options.showToast("操作结果未确认，正在重新同步核实");
+  }
+  await syncAccountAndDevices(state, options.showToast, true, {
+    expectedGeneration: generation,
+    forceRefresh: true,
+  });
+}
+
+/**
+ * 统一执行服务端优先变更：请求成功且会话未切换才提交；失败统一交给出错策略后原样抛出。
  */
 async function runServerFirstMutation(state, authContext, requestFn, commitFn, options = {}) {
   const { auth, generation } = authContext;
@@ -105,9 +127,7 @@ async function runServerFirstMutation(state, authContext, requestFn, commitFn, o
     commitFn(record);
     return record;
   } catch (err) {
-    if (isUnauthorizedError(err) && isCurrentAuthGeneration(state, generation)) {
-      expireCurrentAuth(state, generation, auth, options.showToast);
-    }
+    await handleMutationFailure(state, authContext, err, options);
     throw err;
   }
 }
@@ -235,7 +255,7 @@ export async function configureHostWol(state, endpointId, wolConfigOrNull, optio
   });
 }
 
-/** 删除当前账号下的指定主机；严格等待 DELETE 2xx 后才从列表移除并清空指向它的选择。 */
+/** 删除当前账号下的指定主机；仅在 204 或 { status: "ok" } 确认后移除并清空指向它的选择。 */
 export async function deleteHostDevice(state, endpointId, options = {}) {
   const id = String(endpointId ?? "").trim();
   if (!id) throw new Error("缺少设备 EndpointId");
@@ -352,9 +372,7 @@ export async function renameLocalBrowserDevice(state, newName, options = {}) {
             : "";
         if (isAuthoritativeLocalBrowserName(authoritativeName)) canonicalName = authoritativeName;
       } catch (err) {
-        if (isUnauthorizedError(err) && isCurrentAuthGeneration(state, generation)) {
-          expireCurrentAuth(state, generation, auth, options.showToast);
-        }
+        await handleMutationFailure(state, { auth, generation }, err, options);
         throw err;
       }
     }

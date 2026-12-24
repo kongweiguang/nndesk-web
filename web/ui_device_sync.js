@@ -31,6 +31,7 @@ import {
   isNotFoundError,
   isSessionRequestCurrent,
   isUnauthorizedError,
+  renderAccountSession,
   stopAccountSyncTimer,
 } from "./ui_device_session.js";
 
@@ -39,34 +40,9 @@ export {
   isCurrentAuthGeneration,
   stopAccountSyncTimer,
 } from "./ui_device_session.js";
-export {
-  configureHostWol,
-  deleteHostDevice,
-  renameHostDevice,
-  renameLocalBrowserDevice,
-  toggleFavoriteHostDevice,
-} from "./ui_device_mutations.js";
 export { localBrowserDisplayName } from "./ui_devices.js";
 
 const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
-
-/** 安全更新文本节点，允许在无 DOM 的契约测试中运行同一同步逻辑。 */
-function setText(id, text) {
-  const el = $(id);
-  if (el) el.textContent = text;
-}
-
-/** 安全更新元素类名，避免测试环境缺失节点时阻断同步。 */
-function setClass(id, className) {
-  const el = $(id);
-  if (el) el.className = className;
-}
-
-/** 安全切换 hidden 属性。 */
-function setHidden(id, hidden) {
-  const el = $(id);
-  if (el) el.hidden = Boolean(hidden);
-}
 
 /** 每 30 秒刷新完整设备快照并续期浏览器主控心跳；请求入口共用 syncInFlight 串行化。 */
 function ensureAccountSyncTimer(state, showToast) {
@@ -282,32 +258,24 @@ export function syncAccountAndDevices(
   state,
   showToast,
   quiet = false,
-  { heartbeat = false, expectedGeneration } = {}
+  { heartbeat = false, expectedGeneration, forceRefresh = false } = {}
 ) {
   const generation = expectedGeneration ?? currentSessionGeneration(state);
   if (!isCurrentAuthGeneration(state, generation)) return Promise.resolve();
   if (!state.auth?.token) {
     stopAccountSyncTimer(state);
     abortSessionRequests(state);
-    setText("account-label", "登录账号");
-    setClass("account-dot", "dot");
-    setHidden("account-logged-out", false);
-    setHidden("account-logged-in", true);
+    renderAccountSession(state);
     clearAccountDeviceSnapshot(state);
     return Promise.resolve();
   }
 
   const auth = state.auth;
-  setText("account-label", auth.user?.username || "已登录");
-  setClass("account-dot", "dot online");
-  setHidden("account-logged-out", true);
-  setHidden("account-logged-in", false);
-  setText("acc-user-title", `账号：${auth.user?.username || ""}`);
-  setText("acc-user-meta", `服务器：${auth.serverUrl}`);
+  renderAccountSession(state);
 
   const inFlight = state.syncInFlight;
   if (inFlight && inFlight.generation === generation) {
-    if (heartbeat) inFlight.refreshAfter = true;
+    if (heartbeat || forceRefresh) inFlight.refreshAfter = true;
     return inFlight.promise;
   }
 

@@ -12,6 +12,15 @@ import { localBrowserDisplayName } from "./ui_devices.js";
 
 const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
 
+let activeManagementReset = null;
+
+/** 关闭当前工作台的全部管理弹层并清理闭包草稿；会话模块通过重置钩子统一调用。 */
+export function resetDeviceManagementState() {
+  if (!activeManagementReset) return false;
+  activeManagementReset();
+  return true;
+}
+
 /** 将错误消息安全写入内联提示；空消息时隐藏节点。 */
 function setInlineError(el, message) {
   if (!el) return;
@@ -56,10 +65,13 @@ function setButtonBusyLabel(button, busy, busyText, idleText) {
  * `selectedHost` 在调用时返回当前选中的受管主机，避免闭包缓存过期设备。
  */
 export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
-  if (typeof document === "undefined") return;
+  if (typeof document === "undefined") return null;
+  activeManagementReset = null;
   const notify = (msg, ms) => {
     if (typeof showToast === "function") showToast(msg, ms);
   };
+  // 会话重置递增此代次；任何旧异步回调都不得恢复旧弹层、草稿或忙碌态。
+  let operationGeneration = 0;
 
   // 1. 收藏切换：按钮忙碌期间禁用，失败仅提示且不改变既有状态。
   const favoriteBtn = $("btn-dev-favorite");
@@ -67,13 +79,17 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
     favoriteBtn.onclick = async () => {
       const device = selectedHost();
       if (!device || favoriteBtn.disabled) return;
+      const generation = operationGeneration;
       favoriteBtn.disabled = true;
       try {
         await toggleFavoriteHostDevice(state, device.endpoint_id, { showToast });
+        if (generation !== operationGeneration) return;
       } catch (err) {
-        notify(`收藏状态更新失败：${err?.message || err}`);
+        if (generation === operationGeneration) {
+          notify(`收藏状态更新失败：${err?.message || err}`);
+        }
       } finally {
-        favoriteBtn.disabled = false;
+        if (generation === operationGeneration) favoriteBtn.disabled = false;
       }
     };
   }
@@ -115,6 +131,7 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
   renameForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (renameBusy) return;
+    const generation = operationGeneration;
     const validation = validateDisplayName(renameInput?.value);
     if (validation.error) {
       setInlineError(renameError, validation.error);
@@ -127,15 +144,20 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
     setButtonBusyLabel(renameSave, true, "保存中...", "保存名称");
     try {
       await renameHostDevice(state, renameTargetId, validation.name, { showToast });
+      if (generation !== operationGeneration) return;
       renameBusy = false;
       if (renameBackdrop) renameBackdrop.hidden = true;
       notify("已更新设备名称");
     } catch (err) {
-      setInlineError(renameError, `重命名失败：${err?.message || err}`);
+      if (generation === operationGeneration) {
+        setInlineError(renameError, `重命名失败：${err?.message || err}`);
+      }
     } finally {
-      renameBusy = false;
-      setControlsDisabled(renameControls, false);
-      setButtonBusyLabel(renameSave, false, "保存中...", "保存名称");
+      if (generation === operationGeneration) {
+        renameBusy = false;
+        setControlsDisabled(renameControls, false);
+        setButtonBusyLabel(renameSave, false, "保存中...", "保存名称");
+      }
     }
   });
 
@@ -205,6 +227,7 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
   wolForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (wolBusy) return;
+    const generation = operationGeneration;
     const mac = String(wolMacInput?.value || "").trim();
     const broadcast = String(wolBroadcastInput?.value || "").trim();
     const portRaw = String(wolPortInput?.value || "").trim();
@@ -233,28 +256,35 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
         { wol_mac: mac, wol_broadcast: broadcast, wol_port: port },
         { showToast }
       );
+      if (generation !== operationGeneration) return;
       wolBusy = false;
       if (wolBackdrop) wolBackdrop.hidden = true;
       notify("已保存网络唤醒配置");
     } catch (err) {
-      setInlineError(wolError, `保存 WoL 配置失败：${err?.message || err}`);
+      if (generation === operationGeneration) {
+        setInlineError(wolError, `保存 WoL 配置失败：${err?.message || err}`);
+      }
     } finally {
-      applyWolPending(false);
+      if (generation === operationGeneration) applyWolPending(false);
     }
   });
   wolClear?.addEventListener("click", async () => {
     if (wolBusy) return;
+    const generation = operationGeneration;
     setInlineError(wolError, "");
     applyWolPending(true, "clear");
     try {
       await configureHostWol(state, wolTargetId, null, { showToast });
+      if (generation !== operationGeneration) return;
       wolBusy = false;
       if (wolBackdrop) wolBackdrop.hidden = true;
       notify("已清除网络唤醒配置");
     } catch (err) {
-      setInlineError(wolError, `清除 WoL 配置失败：${err?.message || err}`);
+      if (generation === operationGeneration) {
+        setInlineError(wolError, `清除 WoL 配置失败：${err?.message || err}`);
+      }
     } finally {
-      applyWolPending(false);
+      if (generation === operationGeneration) applyWolPending(false);
     }
   });
 
@@ -294,21 +324,27 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
   deleteForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (deleteBusy) return;
+    const generation = operationGeneration;
     deleteBusy = true;
     setInlineError(deleteError, "");
     setControlsDisabled(deleteControls, true);
     setButtonBusyLabel(deleteConfirm, true, "删除中...", "确认删除主机");
     try {
       await deleteHostDevice(state, deleteTargetId, { showToast });
+      if (generation !== operationGeneration) return;
       deleteBusy = false;
       if (deleteBackdrop) deleteBackdrop.hidden = true;
       notify("已删除主机并解除当前账号绑定");
     } catch (err) {
-      setInlineError(deleteError, `删除失败：${err?.message || err}`);
+      if (generation === operationGeneration) {
+        setInlineError(deleteError, `删除失败：${err?.message || err}`);
+      }
     } finally {
-      deleteBusy = false;
-      setControlsDisabled(deleteControls, false);
-      setButtonBusyLabel(deleteConfirm, false, "删除中...", "确认删除主机");
+      if (generation === operationGeneration) {
+        deleteBusy = false;
+        setControlsDisabled(deleteControls, false);
+        setButtonBusyLabel(deleteConfirm, false, "删除中...", "确认删除主机");
+      }
     }
   });
 
@@ -350,6 +386,7 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
   localNameForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (localNameBusy) return;
+    const generation = operationGeneration;
     const validation = validateDisplayName(localNameInput?.value);
     if (validation.error) {
       setFeedback(localNameFeedback, validation.error, "error");
@@ -362,15 +399,59 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
     setButtonBusyLabel(localNameSave, true, "保存中...", "保存");
     try {
       const saved = await renameLocalBrowserDevice(state, validation.name, { showToast });
+      if (generation !== operationGeneration) return;
       if (localNameInput) localNameInput.value = saved;
       setFeedback(localNameFeedback, "已保存本机浏览器名称", "success");
       notify("已保存本机浏览器名称");
     } catch (err) {
-      setFeedback(localNameFeedback, `保存失败：${err?.message || err}`, "error");
+      if (generation === operationGeneration) {
+        setFeedback(localNameFeedback, `保存失败：${err?.message || err}`, "error");
+      }
     } finally {
-      localNameBusy = false;
-      setControlsDisabled([localNameInput, localNameSave], false);
-      setButtonBusyLabel(localNameSave, false, "保存中...", "保存");
+      if (generation === operationGeneration) {
+        localNameBusy = false;
+        setControlsDisabled([localNameInput, localNameSave], false);
+        setButtonBusyLabel(localNameSave, false, "保存中...", "保存");
+      }
     }
   });
+
+  /** 强制关闭乃至忙碌中的弹层，并使所有在途 UI 回调失效；网络层会话代次由调用方统一递增。 */
+  const resetManagementState = () => {
+    operationGeneration += 1;
+
+    renameBusy = false;
+    renameTargetId = "";
+    if (renameBackdrop) renameBackdrop.hidden = true;
+    if (renameInput) renameInput.value = "";
+    setInlineError(renameError, "");
+    setControlsDisabled(renameControls, false);
+    setButtonBusyLabel(renameSave, false, "保存中...", "保存名称");
+
+    wolBusy = false;
+    wolTargetId = "";
+    if (wolBackdrop) wolBackdrop.hidden = true;
+    if (wolMacInput) wolMacInput.value = "";
+    if (wolBroadcastInput) wolBroadcastInput.value = "";
+    if (wolPortInput) wolPortInput.value = "";
+    setInlineError(wolError, "");
+    applyWolPending(false);
+
+    deleteBusy = false;
+    deleteTargetId = "";
+    if (deleteBackdrop) deleteBackdrop.hidden = true;
+    if (deleteName) deleteName.textContent = "";
+    setInlineError(deleteError, "");
+    setControlsDisabled(deleteControls, false);
+    setButtonBusyLabel(deleteConfirm, false, "删除中...", "确认删除主机");
+
+    localNameBusy = false;
+    if (localNameInput) localNameInput.value = localBrowserDisplayName();
+    setFeedback(localNameFeedback, "");
+    setControlsDisabled([localNameInput, localNameSave], false);
+    setButtonBusyLabel(localNameSave, false, "保存中...", "保存");
+    if (favoriteBtn) favoriteBtn.disabled = false;
+  };
+  activeManagementReset = resetManagementState;
+  return resetManagementState;
 }
