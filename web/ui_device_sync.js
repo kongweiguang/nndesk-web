@@ -148,13 +148,17 @@ async function runAccountDeviceSync(state, showToast, quiet, expectedGeneration,
       endpointId = await resolveLocalEndpointId();
       if (!stillCurrent() || !endpointId) return;
       try {
+        const reqMutationVersion = getMutationVersion(state);
         const record = await heartbeatDevice(serverUrl, auth.token, endpointId, relayUrl, { signal });
         if (!stillCurrent()) return;
-        applyAuthoritativeLocalName(state, record);
+        if (getMutationVersion(state) === reqMutationVersion) {
+          applyAuthoritativeLocalName(state, record);
+        }
       } catch (err) {
         if (isAbortError(err)) return;
         if (isUnauthorizedError(err)) throw err;
         if (isNotFoundError(err)) {
+          const reqMutationVersion = getMutationVersion(state);
           try {
             const record = await registerDevice(
               serverUrl,
@@ -165,7 +169,9 @@ async function runAccountDeviceSync(state, showToast, quiet, expectedGeneration,
               { signal }
             );
             if (!stillCurrent()) return;
-            applyAuthoritativeLocalName(state, record);
+            if (getMutationVersion(state) === reqMutationVersion) {
+              applyAuthoritativeLocalName(state, record);
+            }
           } catch (regErr) {
             if (isAbortError(regErr)) return;
             if (isUnauthorizedError(regErr)) throw regErr;
@@ -180,6 +186,7 @@ async function runAccountDeviceSync(state, showToast, quiet, expectedGeneration,
       endpointId = await resolveLocalEndpointId();
       if (!stillCurrent()) return;
       try {
+        const reqMutationVersion = getMutationVersion(state);
         const record = await registerDevice(
           serverUrl,
           auth.token,
@@ -189,7 +196,9 @@ async function runAccountDeviceSync(state, showToast, quiet, expectedGeneration,
           { signal }
         );
         if (!stillCurrent()) return;
-        applyAuthoritativeLocalName(state, record);
+        if (getMutationVersion(state) === reqMutationVersion) {
+          applyAuthoritativeLocalName(state, record);
+        }
       } catch (err) {
         if (isAbortError(err)) return;
         if (isUnauthorizedError(err)) throw err;

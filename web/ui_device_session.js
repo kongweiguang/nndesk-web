@@ -116,6 +116,37 @@ export function bumpMutationVersion(state) {
   return state.mutationVersion;
 }
 
+// 按 state 与账号会话代次隔离的端点变更队列，避免同一设备的并发 PATCH/DELETE 乱序回写。
+const endpointMutationQueues = new WeakMap();
+
+/**
+ * 将同一端点（或同一本机逻辑身份）的设备变更按提交顺序串行执行。
+ * 前序失败不阻断后续独立操作；队列链路吞掉拒绝仅用于推进，调用方仍收到原始 Promise 结果。
+ */
+export function enqueueEndpointMutation(state, endpointKey, task) {
+  const generation = currentSessionGeneration(state);
+  const key = `${generation}:${String(endpointKey ?? "").trim().toLowerCase()}`;
+  let queues = endpointMutationQueues.get(state);
+  if (!queues) {
+    queues = new Map();
+    endpointMutationQueues.set(state, queues);
+  }
+  const previous = queues.get(key) || Promise.resolve();
+  const result = previous.then(
+    () => task(),
+    () => task()
+  );
+  const chain = result.then(
+    () => {},
+    () => {}
+  );
+  queues.set(key, chain);
+  chain.then(() => {
+    if (queues.get(key) === chain) queues.delete(key);
+  });
+  return result;
+}
+
 /** 核验异步请求结果仍归属于同一会话代次与同一 Bearer Token。 */
 export function isSessionRequestCurrent(state, generation, auth) {
   return (

@@ -2,6 +2,7 @@
 // 账号设备快照投影与并发代次回归测试：锁定严格解析、主控分类和本机优先展示约定。
 
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import test from "node:test";
 
 import {
@@ -30,9 +31,44 @@ import {
 import {
   isMoreDeviceSelected,
   localBrowserDisplayName,
+  persistLocalBrowserName,
+  readPersistedLocalBrowserName,
   renderDevices,
   switchConsoleView,
 } from "../web/ui_devices.js";
+
+// 测试环境没有编译产物：用同步模块钩子把 WASM 胶水替换为可切换行为的桩，
+// 继续走真实的 ensureWasmLoaded 懒加载路径以覆盖登录态身份初始化分支。
+const wasmStubSource = `
+export default async function init() {}
+export function get_or_create_browser_identity() {
+  const behavior = globalThis.__nndeskWasmIdentityBehavior;
+  if (!behavior) throw new Error("test wasm behavior not configured");
+  if (behavior.throwError) throw new Error(behavior.throwError);
+  return behavior.identity;
+}
+`;
+const wasmStubUrl = `data:text/javascript;base64,${Buffer.from(wasmStubSource).toString("base64")}`;
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier.startsWith("./pkg/nndesk_web.js")) {
+      return { url: wasmStubUrl, shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+/** 临时配置 WASM 身份桩行为并在用例结束后恢复全局状态。 */
+async function withWasmIdentityBehavior(behavior, run) {
+  const previous = globalThis.__nndeskWasmIdentityBehavior;
+  globalThis.__nndeskWasmIdentityBehavior = behavior;
+  try {
+    await run();
+  } finally {
+    if (previous === undefined) delete globalThis.__nndeskWasmIdentityBehavior;
+    else globalThis.__nndeskWasmIdentityBehavior = previous;
+  }
+}
 
 /** 构造最小 JSON Response 替身，让请求契约测试不依赖真实服务器。 */
 function jsonResponse(body, status = 200) {
@@ -467,6 +503,51 @@ test("主机变更函数在服务端成功后才提交权威结果", async () =>
   assert.ok(state.mutationVersion >= 5);
 });
 
+test("并发收藏与重命名按提交顺序串行执行且不回滚新名称", async () => {
+  const state = makeSyncState({
+    devices: [makeHost({ name: "old", favorite: false })],
+  });
+  const requests = [];
+  let resolveFavorite;
+  let markFavoriteStarted;
+  const favoriteStarted = new Promise((resolve) => {
+    markFavoriteStarted = resolve;
+  });
+  await withFetch((url, init) => {
+    if (url.endsWith("/api/v1/devices/host-1") && init.method === "PATCH") {
+      const body = JSON.parse(init.body);
+      if (body.favorite !== undefined) {
+        requests.push({ kind: "favorite", body });
+        markFavoriteStarted();
+        return new Promise((resolve) => {
+          resolveFavorite = resolve;
+        });
+      }
+      if (body.name !== undefined) {
+        requests.push({ kind: "rename", body, currentFavorite: state.devices[0].favorite });
+        return Promise.resolve(
+          jsonResponse({ ...state.devices[0], endpoint_id: "host-1", name: "new", favorite: true })
+        );
+      }
+    }
+    throw new Error(`unexpected ${init.method} ${url}`);
+  }, async () => {
+    const favoritePromise = toggleFavoriteHostDevice(state, "host-1");
+    const renamePromise = renameHostDevice(state, "host-1", "new");
+    await favoriteStarted;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0].body, { favorite: true });
+    resolveFavorite(jsonResponse({ endpoint_id: "host-1", name: "old", favorite: true }));
+    await Promise.all([favoritePromise, renamePromise]);
+  });
+  assert.deepEqual(requests.map((request) => request.kind), ["favorite", "rename"]);
+  assert.deepEqual(requests[1].body, { name: "new" });
+  assert.equal(requests[1].currentFavorite, true);
+  assert.equal(state.devices[0].name, "new");
+  assert.equal(state.devices[0].favorite, true);
+});
+
 test("变更请求 401 清理会话与设备快照", async () => {
   const state = makeSyncState({
     devices: [makeHost()],
@@ -790,6 +871,129 @@ test("renameLocalBrowserDevice 登录时先 PATCH 并保存权威名称，未登
     assert.equal(failed.mutationVersion, 4);
     assert.equal(localBrowserDisplayName(), "离线本机名");
   });
+});
+
+test("迟到心跳响应不覆盖已提交的本机浏览器新名称", async () => {
+  await withLocalStorage(async () => {
+    const state = makeSyncState({ localEndpointId: "local-ep" });
+    let resolveHeartbeat;
+    let markHeartbeatStarted;
+    const heartbeatStarted = new Promise((resolve) => {
+      markHeartbeatStarted = resolve;
+    });
+    let listCalls = 0;
+    try {
+      await withFetch((url, init) => {
+        if (url.endsWith("/api/v1/devices/heartbeat") && init.method === "POST") {
+          markHeartbeatStarted();
+          return new Promise((resolve) => {
+            resolveHeartbeat = resolve;
+          });
+        }
+        if (url.endsWith("/api/v1/devices/local-ep") && init.method === "PATCH") {
+          return Promise.resolve(
+            jsonResponse({ endpoint_id: "local-ep", name: "Browser2", role: "controller", client_kind: "web" })
+          );
+        }
+        if (url.includes("/api/v1/devices?include_controllers=true")) {
+          listCalls += 1;
+          return Promise.resolve(
+            jsonResponse({ error: { code: "server_error", message: "列表同步失败" } }, 500)
+          );
+        }
+        throw new Error(`unexpected ${init.method} ${url}`);
+      }, async () => {
+        const syncPromise = syncAccountAndDevices(state, () => {}, true, { heartbeat: true });
+        await heartbeatStarted;
+        const saved = await renameLocalBrowserDevice(state, "Browser2");
+        assert.equal(saved, "Browser2");
+        assert.equal(localBrowserDisplayName(), "Browser2");
+        resolveHeartbeat(
+          jsonResponse({ endpoint_id: "local-ep", name: "Browser1", role: "controller", client_kind: "web" })
+        );
+        await syncPromise;
+      });
+      assert.equal(listCalls, 1);
+      assert.equal(localBrowserDisplayName(), "Browser2");
+      assert.equal(state.moreDevices[0].name, "Browser2");
+    } finally {
+      stopAccountSyncTimer(state);
+    }
+  });
+});
+
+test("已登录且本机 EndpointId 未初始化时先解析 WASM 身份再 PATCH 并保存权威名称", async () => {
+  await withLocalStorage(async () => {
+    const dom = installFakeDom(["local-ep-display"]);
+    try {
+      const state = makeSyncState({ localEndpointId: "" });
+      const requests = [];
+      await withWasmIdentityBehavior({ identity: { endpoint_id: "resolved-local-id" } }, async () => {
+        await withFetch(async (url, init) => {
+          requests.push({ url, method: init.method, body: JSON.parse(init.body) });
+          return jsonResponse({ endpoint_id: "resolved-local-id", name: "服务端定名" });
+        }, async () => {
+          const saved = await renameLocalBrowserDevice(state, " 新本机名 ");
+          assert.equal(saved, "服务端定名");
+        });
+      });
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].method, "PATCH");
+      assert.match(requests[0].url, /\/api\/v1\/devices\/resolved-local-id$/);
+      assert.deepEqual(requests[0].body, { name: "新本机名" });
+      assert.equal(state.localEndpointId, "resolved-local-id");
+      assert.equal(dom.elements.get("local-ep-display").value, "resolved-local-id");
+      assert.equal(localBrowserDisplayName(), "服务端定名");
+      assert.equal(state.mutationVersion, 1);
+    } finally {
+      dom.restore();
+    }
+  });
+});
+
+test("已登录且 WASM 失败或返回空 EndpointId 时拒绝重命名且不伪装成功", async () => {
+  for (const behavior of [
+    { throwError: "wasm 身份初始化失败" },
+    { identity: { endpoint_id: "" } },
+  ]) {
+    await withLocalStorage(async () => {
+      const state = makeSyncState({
+        localEndpointId: "",
+        mutationVersion: 3,
+        moreDevices: [
+          {
+            endpoint_id: "",
+            name: "旧本机名",
+            is_local: true,
+            local_key: LOCAL_BROWSER_KEY,
+            client_kind: "web",
+            role: "controller",
+            online: true,
+          },
+        ],
+      });
+      persistLocalBrowserName("旧本机名");
+      let fetchCalled = false;
+      await withWasmIdentityBehavior(behavior, async () => {
+        await withFetch(async () => {
+          fetchCalled = true;
+          throw new Error("不应发起请求");
+        }, async () => {
+          await assert.rejects(
+            () => renameLocalBrowserDevice(state, "新本机名"),
+            (error) =>
+              error instanceof Error && error.message === "本机节点身份尚未初始化，请稍后重试"
+          );
+        });
+      });
+      assert.equal(fetchCalled, false);
+      assert.equal(state.localEndpointId, "");
+      assert.equal(state.mutationVersion, 3);
+      assert.equal(localBrowserDisplayName(), "旧本机名");
+      assert.equal(state.moreDevices[0].name, "旧本机名");
+      assert.equal(readPersistedLocalBrowserName(), "旧本机名");
+    });
+  }
 });
 
 test("移动浏览器与原生手机主控端分型正确且时间格式化为本地可读文本", () => {

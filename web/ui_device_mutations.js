@@ -3,6 +3,7 @@
 
 import { deleteDevice, patchDevice } from "./api.js";
 import { LOCAL_BROWSER_KEY } from "./device_projection.js";
+import { ensureWasmLoaded } from "./transport.js";
 import {
   isAuthoritativeLocalBrowserName,
   persistLocalBrowserName,
@@ -13,12 +14,15 @@ import {
   bumpMutationVersion,
   createAbortError,
   currentSessionGeneration,
+  enqueueEndpointMutation,
   ensureSessionAbortController,
   expireCurrentAuth,
   isCurrentAuthGeneration,
   isUnauthorizedError,
   isSessionRequestCurrent,
 } from "./ui_device_session.js";
+
+const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
 
 /** 读取当前已登录账号上下文；未登录时直接拒绝服务端写入。 */
 function requireAuthContext(state) {
@@ -89,6 +93,9 @@ function commitHostUpdate(state, endpointId, updater) {
  */
 async function runServerFirstMutation(state, authContext, requestFn, commitFn, options = {}) {
   const { auth, generation } = authContext;
+  if (!isSessionRequestCurrent(state, generation, auth)) {
+    throw createAbortError("会话已切换，操作已取消");
+  }
   const controller = ensureSessionAbortController(state);
   try {
     const record = await requestFn(controller.signal);
@@ -111,18 +118,20 @@ export async function renameHostDevice(state, endpointId, newName, options = {})
   const id = String(endpointId ?? "").trim();
   if (!id) throw new Error("缺少设备 EndpointId");
   const authContext = requireAuthContext(state);
-  if (!findHostDevice(state, id)) throw new Error("未找到对应主机设备");
-  return runServerFirstMutation(
-    state,
-    authContext,
-    (signal) => patchDevice(authContext.serverUrl, authContext.auth.token, id, { name }, { signal }),
-    (record) => {
-      commitHostUpdate(state, id, (device) =>
-        buildUpdatedHost(device, { name }, record)
-      );
-    },
-    options
-  );
+  return enqueueEndpointMutation(state, id, async () => {
+    if (!findHostDevice(state, id)) throw new Error("未找到对应主机设备");
+    return runServerFirstMutation(
+      state,
+      authContext,
+      (signal) => patchDevice(authContext.serverUrl, authContext.auth.token, id, { name }, { signal }),
+      (record) => {
+        commitHostUpdate(state, id, (device) =>
+          buildUpdatedHost(device, { name }, record)
+        );
+      },
+      options
+    );
+  });
 }
 
 /** 切换指定主机收藏状态：先向服务端提交目标布尔值，失败不改变本地收藏态。 */
@@ -130,27 +139,29 @@ export async function toggleFavoriteHostDevice(state, endpointId, options = {}) 
   const id = String(endpointId ?? "").trim();
   if (!id) throw new Error("缺少设备 EndpointId");
   const authContext = requireAuthContext(state);
-  const device = findHostDevice(state, id);
-  if (!device) throw new Error("未找到对应主机设备");
-  const nextFavorite = !Boolean(device.favorite);
-  return runServerFirstMutation(
-    state,
-    authContext,
-    (signal) =>
-      patchDevice(
-        authContext.serverUrl,
-        authContext.auth.token,
-        id,
-        { favorite: nextFavorite },
-        { signal }
-      ),
-    (record) => {
-      commitHostUpdate(state, id, (current) =>
-        buildUpdatedHost(current, { favorite: nextFavorite }, record)
-      );
-    },
-    options
-  );
+  return enqueueEndpointMutation(state, id, async () => {
+    const device = findHostDevice(state, id);
+    if (!device) throw new Error("未找到对应主机设备");
+    const nextFavorite = !Boolean(device.favorite);
+    return runServerFirstMutation(
+      state,
+      authContext,
+      (signal) =>
+        patchDevice(
+          authContext.serverUrl,
+          authContext.auth.token,
+          id,
+          { favorite: nextFavorite },
+          { signal }
+        ),
+      (record) => {
+        commitHostUpdate(state, id, (current) =>
+          buildUpdatedHost(current, { favorite: nextFavorite }, record)
+        );
+      },
+      options
+    );
+  });
 }
 
 /** 归一化 WoL 配置为三态 PATCH 字段：null 清除整组，undefined 省略，其余原样/数值校验。 */
@@ -210,16 +221,18 @@ export async function configureHostWol(state, endpointId, wolConfigOrNull, optio
   if (!id) throw new Error("缺少设备 EndpointId");
   const patch = buildWolPatch(wolConfigOrNull);
   const authContext = requireAuthContext(state);
-  if (!findHostDevice(state, id)) throw new Error("未找到对应主机设备");
-  return runServerFirstMutation(
-    state,
-    authContext,
-    (signal) => patchDevice(authContext.serverUrl, authContext.auth.token, id, patch, { signal }),
-    (record) => {
-      commitHostUpdate(state, id, (device) => buildUpdatedHost(device, patch, record));
-    },
-    options
-  );
+  return enqueueEndpointMutation(state, id, async () => {
+    if (!findHostDevice(state, id)) throw new Error("未找到对应主机设备");
+    return runServerFirstMutation(
+      state,
+      authContext,
+      (signal) => patchDevice(authContext.serverUrl, authContext.auth.token, id, patch, { signal }),
+      (record) => {
+        commitHostUpdate(state, id, (device) => buildUpdatedHost(device, patch, record));
+      },
+      options
+    );
+  });
 }
 
 /** 删除当前账号下的指定主机；严格等待 DELETE 2xx 后才从列表移除并清空指向它的选择。 */
@@ -227,27 +240,29 @@ export async function deleteHostDevice(state, endpointId, options = {}) {
   const id = String(endpointId ?? "").trim();
   if (!id) throw new Error("缺少设备 EndpointId");
   const authContext = requireAuthContext(state);
-  if (!findHostDevice(state, id)) throw new Error("未找到对应主机设备");
-  return runServerFirstMutation(
-    state,
-    authContext,
-    (signal) => deleteDevice(authContext.serverUrl, authContext.auth.token, id, { signal }),
-    () => {
-      const key = id.toLowerCase();
-      state.devices = (Array.isArray(state.devices) ? state.devices : []).filter(
-        (device) => String(device?.endpoint_id ?? "").trim().toLowerCase() !== key
-      );
-      if (
-        state.selectedItem?.kind === "host" &&
-        String(state.selectedItem.endpointId ?? "").trim().toLowerCase() === key
-      ) {
-        setSelectedItem(state, null);
-      }
-      bumpMutationVersion(state);
-      renderDevices(state);
-    },
-    options
-  );
+  return enqueueEndpointMutation(state, id, async () => {
+    if (!findHostDevice(state, id)) throw new Error("未找到对应主机设备");
+    return runServerFirstMutation(
+      state,
+      authContext,
+      (signal) => deleteDevice(authContext.serverUrl, authContext.auth.token, id, { signal }),
+      () => {
+        const key = id.toLowerCase();
+        state.devices = (Array.isArray(state.devices) ? state.devices : []).filter(
+          (device) => String(device?.endpoint_id ?? "").trim().toLowerCase() !== key
+        );
+        if (
+          state.selectedItem?.kind === "host" &&
+          String(state.selectedItem.endpointId ?? "").trim().toLowerCase() === key
+        ) {
+          setSelectedItem(state, null);
+        }
+        bumpMutationVersion(state);
+        renderDevices(state);
+      },
+      options
+    );
+  });
 }
 
 /** 更新本地快照中本机浏览器行的显示名称，保持服务端富化字段不变。 */
@@ -274,46 +289,81 @@ function applyLocalBrowserNameToState(state, name) {
 }
 
 /**
- * 重命名本机浏览器：已登录且已有本机 EndpointId 时先 PATCH 服务端并拉回权威名称，
- * 再保存本地缓存；未登录或尚无 EndpointId 时仅保存本地，失败时不覆盖本地状态。
+ * 重命名本机浏览器：已登录时先确保本机 EndpointId 已初始化，再 PATCH 服务端并拉回权威名称，
+ * 最后保存本地缓存；未登录仅保存本地，任何失败都不覆盖本地状态或伪装成功。
  */
 export async function renameLocalBrowserDevice(state, newName, options = {}) {
   const name = normalizeHostName(newName);
   const token = state?.auth?.token || "";
-  const endpointId = String(state?.localEndpointId ?? "").trim();
-  let canonicalName = name;
+  const authContext = token ? requireAuthContext(state) : null;
+  return enqueueEndpointMutation(state, `local:${LOCAL_BROWSER_KEY}`, async () => {
+    let canonicalName = name;
 
-  if (token && endpointId) {
-    const authContext = requireAuthContext(state);
-    const controller = ensureSessionAbortController(state);
-    try {
-      const record = await patchDevice(
-        authContext.serverUrl,
-        authContext.auth.token,
-        endpointId,
-        { name },
-        { signal: controller.signal }
-      );
-      if (!isSessionRequestCurrent(state, authContext.generation, authContext.auth)) {
+    if (authContext) {
+      const { auth, generation } = authContext;
+      if (!isSessionRequestCurrent(state, generation, auth)) {
         throw createAbortError("会话已切换，操作已取消");
       }
-      const authoritativeName =
-        record && typeof record === "object" && typeof record.name === "string"
-          ? record.name.trim()
-          : "";
-      if (isAuthoritativeLocalBrowserName(authoritativeName)) canonicalName = authoritativeName;
-    } catch (err) {
-      if (isUnauthorizedError(err) && isCurrentAuthGeneration(state, authContext.generation)) {
-        expireCurrentAuth(state, authContext.generation, authContext.auth, options.showToast);
+      let endpointId = String(state?.localEndpointId ?? "").trim();
+      if (!endpointId) {
+        let wasm = null;
+        try {
+          wasm = await ensureWasmLoaded();
+        } catch {
+          wasm = null;
+        }
+        if (!isSessionRequestCurrent(state, generation, auth)) {
+          throw createAbortError("会话已切换，操作已取消");
+        }
+        if (wasm) {
+          try {
+            const identity = wasm.get_or_create_browser_identity();
+            endpointId = String(identity?.endpoint_id || "").trim();
+          } catch {
+            endpointId = "";
+          }
+        }
+        if (!isSessionRequestCurrent(state, generation, auth)) {
+          throw createAbortError("会话已切换，操作已取消");
+        }
+        if (!endpointId) throw new Error("本机节点身份尚未初始化，请稍后重试");
+        state.localEndpointId = endpointId;
+        const display = $("local-ep-display");
+        if (display) display.value = endpointId;
       }
-      throw err;
+      const controller = ensureSessionAbortController(state);
+      try {
+        if (!isSessionRequestCurrent(state, generation, auth)) {
+          throw createAbortError("会话已切换，操作已取消");
+        }
+        const record = await patchDevice(
+          authContext.serverUrl,
+          auth.token,
+          endpointId,
+          { name },
+          { signal: controller.signal }
+        );
+        if (!isSessionRequestCurrent(state, generation, auth)) {
+          throw createAbortError("会话已切换，操作已取消");
+        }
+        const authoritativeName =
+          record && typeof record === "object" && typeof record.name === "string"
+            ? record.name.trim()
+            : "";
+        if (isAuthoritativeLocalBrowserName(authoritativeName)) canonicalName = authoritativeName;
+      } catch (err) {
+        if (isUnauthorizedError(err) && isCurrentAuthGeneration(state, generation)) {
+          expireCurrentAuth(state, generation, auth, options.showToast);
+        }
+        throw err;
+      }
     }
-  }
 
-  persistLocalBrowserName(canonicalName);
-  state.localBrowserName = canonicalName;
-  applyLocalBrowserNameToState(state, canonicalName);
-  bumpMutationVersion(state);
-  renderDevices(state);
-  return canonicalName;
+    persistLocalBrowserName(canonicalName);
+    state.localBrowserName = canonicalName;
+    applyLocalBrowserNameToState(state, canonicalName);
+    bumpMutationVersion(state);
+    renderDevices(state);
+    return canonicalName;
+  });
 }
