@@ -2,10 +2,12 @@
 // 账号登录/注册表单控制器：注册策略探测、提交代次与双重提交防护、结构化错误恢复及 429 冷却倒计时。
 
 import {
+  createAuthSession,
   loginAccount,
   normalizeServerBase,
   probeServerHealth,
   registerAccount,
+  saveAuthSession,
 } from "./api.js";
 
 const INVITE_LABEL_REQUIRED = "邀请码（必填，请联系管理员或查看服务端 INVITE_CODE）";
@@ -35,6 +37,7 @@ export class AccountAuthController {
     this.onAuthenticated = onAuthenticated;
     this.authSubmitting = false;
     this.authSubmitGen = 0;
+    this.authAbortController = null;
     this.policyProbeSeq = 0;
     this.probeTimer = null;
     // 按操作 + 归一化服务器 URL 保存冷却，切模式/换服不会丢失其他作用域的到期时间。
@@ -413,7 +416,8 @@ export class AccountAuthController {
   }
 
   /**
-   * 提交登录/注册：同一时刻只允许一个 POST，成功/失败结果必须仍匹配捕获的代次、模式和服务器。
+   * 提交登录/注册：同一时刻只允许一个 POST；API 不直接落库，成功响应必须再次匹配代次、模式、服务器且未中止，
+   * 才能持久化会话并触发后续同步，避免迟到响应覆盖其他标签页的新账号。
    */
   async submit(event) {
     event?.preventDefault?.();
@@ -460,23 +464,39 @@ export class AccountAuthController {
 
     this.clearError();
     const gen = ++this.authSubmitGen;
+    this.authAbortController?.abort();
+    const requestController = new AbortController();
+    this.authAbortController = requestController;
+    const { signal } = requestController;
     this.authSubmitting = true;
     this.invalidatePolicyProbe();
     this.renderMode();
     this.onServerChosen?.(serverUrl);
 
     try {
+      let response;
       try {
-        if (mode) await this.api.registerAccount(serverUrl, username, password, invite);
-        else await this.api.loginAccount(serverUrl, username, password);
+        // API 只负责请求；持久化推迟到当前提交代次与取消信号再次确认之后，避免迟到响应覆盖新账号。
+        if (mode) {
+          response = await this.api.registerAccount(serverUrl, username, password, invite, {
+            persist: false,
+            signal,
+          });
+        } else {
+          response = await this.api.loginAccount(serverUrl, username, password, {
+            persist: false,
+            signal,
+          });
+        }
       } catch (err) {
-        if (this.isCurrentSubmission(gen, mode, serverUrl)) {
+        if (this.isCurrentSubmission(gen, mode, serverUrl) && !signal.aborted) {
           this.handleAuthError(err, { operation, serverUrl, mode });
         }
         return;
       }
 
-      if (!this.isCurrentSubmission(gen, mode, serverUrl)) return;
+      if (!this.isCurrentSubmission(gen, mode, serverUrl) || signal.aborted) return;
+      saveAuthSession(createAuthSession(serverUrl, response));
       // 认证成功即清除秘密草稿，后续同步耗时或失败都不再让密码滞留在隐藏表单中。
       if (this.el.password) this.el.password.value = "";
       if (mode) this.clearInviteDraft();
@@ -485,12 +505,13 @@ export class AccountAuthController {
       try {
         await this.onAuthenticated?.({ serverUrl, operation, mode });
       } catch (err) {
-        if (this.isCurrentSubmission(gen, mode, serverUrl)) {
+        if (this.isCurrentSubmission(gen, mode, serverUrl) && !signal.aborted) {
           this.showError(`账号已登录，但后续同步失败：${err?.message || err}`);
         }
       }
     } finally {
       if (gen === this.authSubmitGen) {
+        if (this.authAbortController === requestController) this.authAbortController = null;
         this.authSubmitting = false;
         this.applyPolicy(this.state.registerPolicy);
         this.renderMode();
@@ -499,11 +520,14 @@ export class AccountAuthController {
   }
 
   /**
-   * 会话退出/过期/跨标签页切换时重置表单；递增提交代次可阻止旧登录 POST 迟到后重新打开已登录 UI。
+   * 会话退出/过期/跨标签页切换时递增提交代次并中止在途认证请求，阻止旧响应落库或重新打开已登录 UI。
    * 用户名与服务器偏好保留以便重新登录，密码、邀请码草稿和内联错误必须清空。
    */
   resetForSession() {
     this.authSubmitGen += 1;
+    const requestController = this.authAbortController;
+    this.authAbortController = null;
+    requestController?.abort();
     this.authSubmitting = false;
     this.invalidatePolicyProbe();
     this.clearError();

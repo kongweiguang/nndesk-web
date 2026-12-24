@@ -169,13 +169,13 @@ export function formatLogoutResultMessage(result) {
   if (unbindStatus === "failed") {
     return logoutStatus === "revoked"
       ? "本机已退出，但服务器设备解绑未完成（可稍后在其他端手动移除）"
-      : "本机已退出，但服务器设备解绑和账号吊销均未完成";
+      : "本机已退出，但服务器设备解绑未完成，账号吊销未确认";
   }
   if (logoutStatus === "revoked") {
     return "已退出登录（当前浏览器身份尚未就绪，未执行设备解绑）";
   }
   if (logoutStatus === "skipped") return "已退出登录（未执行服务器设备解绑与账号吊销）";
-  return "本机已退出（未执行设备解绑），服务器账号吊销也未完成";
+  return "本机已退出（未执行设备解绑），服务器账号吊销未确认";
 }
 
 /** 登出时只读取旧浏览器身份，不回写已清空的 state，避免异步解析重新污染登录界面。 */
@@ -187,7 +187,7 @@ async function resolveCurrentBrowserEndpoint() {
 
 /**
  * 显式登出的统一入口：先清空 auth、递增代次中止请求并同步恢复登录 UI，再等待身份解析或网络。
- * 旧登出完成时若会话代次已变化，不再展示可能误导新账号的 Toast。
+ * 将代次校验传入登出编排；新登录接管时跳过旧 DELETE，完成时也不展示误导新账号的 Toast。
  */
 export async function logoutCurrentAccount(
   state,
@@ -204,7 +204,11 @@ export async function logoutCurrentAccount(
     expiredAuth?.serverUrl || state.settings?.serverUrl || "",
     expiredAuth?.token || "",
     endpointId,
-    { rotateIdentity: true, resolveEndpointId }
+    {
+      rotateIdentity: true,
+      resolveEndpointId,
+      isStillCurrent: () => isCurrentAuthGeneration(state, generation) && !state.auth?.token,
+    }
   );
   if (!isCurrentAuthGeneration(state, generation) || state.auth?.token) return result;
   if (typeof showToast === "function") showToast(formatLogoutResultMessage(result));

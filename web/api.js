@@ -239,36 +239,51 @@ export async function probeServerHealth(baseUrl) {
   };
 }
 
-/**
- * 账号登录（`POST /api/v1/auth/login`）。
- */
-export async function loginAccount(baseUrl, username, password) {
-  const res = await apiFetch(baseUrl, "/api/v1/auth/login", {
-    method: "POST",
-    body: { username: username.trim(), password },
-  });
-  saveAuthSession({
-    token: res.token,
-    expiresAt: res.expires_at,
-    user: res.user,
+/** 将认证响应用一处构造为持久化会话，避免 API 默认提交与控制器延迟提交的字段漂移。 */
+export function createAuthSession(baseUrl, res) {
+  return {
+    token: res?.token,
+    expiresAt: res?.expires_at,
+    user: res?.user,
     serverUrl: normalizeServerBase(baseUrl),
-  });
-  return res;
+  };
 }
 
 /**
- * 账号注册（`POST /api/v1/auth/register`）。
+ * 账号登录（`POST /api/v1/auth/login`）。
+ * 默认保留直接调用时的持久化行为；表单控制器传 persist:false 后，仅在提交代次仍有效时由调用方落库。
  */
-export async function registerAccount(baseUrl, username, password, inviteCode = "") {
+export async function loginAccount(
+  baseUrl,
+  username,
+  password,
+  { persist = true, signal = null } = {}
+) {
+  const res = await apiFetch(baseUrl, "/api/v1/auth/login", {
+    method: "POST",
+    body: { username: username.trim(), password },
+    signal,
+  });
+  if (persist) saveAuthSession(createAuthSession(baseUrl, res));
+  return res;
+}
+
+/** 账号注册；参数与登录一致，inviteCode 后的可选配置保持既有直接调用兼容。 */
+export async function registerAccount(
+  baseUrl,
+  username,
+  password,
+  inviteCode = "",
+  { persist = true, signal = null } = {}
+) {
   const body = { username: username.trim(), password };
   if (inviteCode.trim()) body.invite_code = inviteCode.trim();
-  const res = await apiFetch(baseUrl, "/api/v1/auth/register", { method: "POST", body });
-  saveAuthSession({
-    token: res.token,
-    expiresAt: res.expires_at,
-    user: res.user,
-    serverUrl: normalizeServerBase(baseUrl),
+  const res = await apiFetch(baseUrl, "/api/v1/auth/register", {
+    method: "POST",
+    body,
+    signal,
   });
+  if (persist) saveAuthSession(createAuthSession(baseUrl, res));
   return res;
 }
 

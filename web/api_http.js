@@ -62,8 +62,8 @@ function createApiAbortContext(signal, timeoutMs) {
   };
 }
 
-/** 构造设备写入“结果未确认”错误，调用层据此保留快照并重新同步，而不是提交请求草稿。 */
-function createUnconfirmedResponseError(detail, status = 0) {
+/** 构造操作“结果未确认”错误，调用层据此保留快照、重新同步或如实标记失败。 */
+export function createUnconfirmedResponseError(detail, status = 0) {
   const err = new Error(`操作结果未确认，正在重新同步核实：${detail}`);
   err.code = "invalid_response";
   err.status = status;
@@ -73,7 +73,7 @@ function createUnconfirmedResponseError(detail, status = 0) {
 
 /**
  * 统一 HTTP JSON 请求封装，解析服务端结构化中文错误信息。
- * 默认分支保持旧接口兼容；strictJson 仅供设备写入使用，withResponse 用于校验 204 等状态契约。
+ * 默认分支保持旧接口兼容；strictJson 供强契约写入/吊销接口使用，withResponse 用于校验状态契约。
  */
 export async function apiFetch(
   baseUrl,
@@ -201,7 +201,8 @@ function isDeviceViewRecord(data) {
 }
 
 /**
- * 局部修改账号下指定设备；undefined 省略、null 显式清除，响应必须是请求目标的完整 DeviceView。
+ * 局部修改账号下指定设备；undefined 省略、null 显式清除，响应必须是请求目标的完整 DeviceView，
+ * EndpointId 按服务端小写归一化规则比较。
  */
 export async function patchDevice(baseUrl, token, endpointId, patch, { signal } = {}) {
   const id = String(endpointId ?? "").trim();
@@ -221,7 +222,11 @@ export async function patchDevice(baseUrl, token, endpointId, patch, { signal } 
     withResponse: true,
   });
   const record = normalizeDeviceRecord(data);
-  if (!record || record.endpoint_id.trim() !== id || !isDeviceViewRecord(record)) {
+  if (
+    !record ||
+    record.endpoint_id.trim().toLowerCase() !== id.toLowerCase() ||
+    !isDeviceViewRecord(record)
+  ) {
     throw createUnconfirmedResponseError("PATCH 响应不是请求目标的合法 DeviceView", status);
   }
   return record;

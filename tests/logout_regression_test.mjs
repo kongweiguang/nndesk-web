@@ -4,11 +4,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { AUTH_SESSION_KEY, logoutAccount, saveAuthSession } from "../web/api.js";
+import { AUTH_SESSION_KEY, logoutAccount, registerDevice, saveAuthSession } from "../web/api.js";
 import { formatLogoutResultMessage, logoutCurrentAccount } from "../web/ui_console.js";
-import { stopAccountSyncTimer } from "../web/ui_device_session.js";
+import { advanceAuthGeneration, stopAccountSyncTimer } from "../web/ui_device_session.js";
 import {
-  deferred, jsonResponse, makeState, withFetch, withHarness,
+  deferred, htmlResponse, jsonResponse, makeState, withFetch, withHarness,
 } from "./support/account_session_harness.mjs";
 
 test("B2 localEndpointId 为空时先解析旧身份再轮换密钥并解绑", async () => {
@@ -151,4 +151,144 @@ test("B2 浏览器解绑的 DELETE 404 视为目标已不存在", async () => {
     });
     assert.deepEqual(calls, ["DELETE", "POST"]);
   });
+});
+
+test("R2 异步身份解析期间新登录并注册后，旧登出跳过 DELETE 并保留新私钥", async () => {
+  await withHarness(async (harness) => {
+    const state = makeState({ localEndpointId: "" });
+    const oldAuth = state.auth;
+    saveAuthSession(oldAuth);
+    harness.storage.set("nndesk_web_ed25519_sk_v1", "old-browser-key");
+    const resolverGate = deferred();
+    const calls = [];
+    let pending = null;
+    try {
+      await withFetch((url, init) => {
+        const auth = init.headers.Authorization;
+        if (url.endsWith("/api/v1/devices/register")) {
+          calls.push({ kind: "register", auth });
+          return Promise.resolve(
+            jsonResponse({ endpoint_id: "new-browser-node", name: "Bob Browser", role: "controller" })
+          );
+        }
+        if (url.endsWith("/api/v1/auth/logout")) {
+          calls.push({ kind: "logout", auth });
+          return Promise.resolve(jsonResponse({ status: "ok" }));
+        }
+        if (init.method === "DELETE") {
+          calls.push({ kind: "delete", auth, url });
+          return Promise.resolve(jsonResponse({ status: "ok" }));
+        }
+        throw new Error(`unexpected ${init.method} ${url}`);
+      }, async () => {
+        pending = logoutCurrentAccount(state, () => {}, {
+          resolveEndpointId: () => resolverGate.promise,
+        });
+
+        // 解析等待期间，当前页已切到 Bob，并用新私钥注册了同名浏览器节点。
+        const bobSession = {
+          token: "token-bob",
+          serverUrl: "https://desk.example",
+          user: { username: "bob" },
+        };
+        saveAuthSession(bobSession);
+        state.auth = bobSession;
+        advanceAuthGeneration(state);
+        harness.storage.set("nndesk_web_ed25519_sk_v1", "new-browser-key");
+        await registerDevice(
+          "https://desk.example",
+          "token-bob",
+          "new-browser-node",
+          "Bob Browser",
+          ""
+        );
+
+        resolverGate.resolve("new-browser-node");
+        const result = await pending;
+        assert.equal(result.unbindStatus, "skipped");
+        assert.equal(result.unbound, null);
+        assert.equal(result.endpointId, "");
+        assert.equal(result.logoutStatus, "revoked");
+        assert.equal(state.auth.token, "token-bob");
+        assert.equal(JSON.parse(harness.storage.get(AUTH_SESSION_KEY)).token, "token-bob");
+        assert.equal(harness.storage.get("nndesk_web_ed25519_sk_v1"), "new-browser-key");
+      });
+      assert.deepEqual(calls.map((call) => call.kind), ["register", "logout"]);
+      assert.equal(calls[0].auth, "Bearer token-bob");
+      assert.equal(calls[1].auth, "Bearer token-a");
+    } finally {
+      resolverGate.resolve("");
+      if (pending) await pending;
+      stopAccountSyncTimer(state);
+    }
+  });
+});
+
+test("R2 已知 EndpointId 在旧上下文失效时跳过 DELETE，常规登出仍正常解绑", async () => {
+  await withHarness(async (harness) => {
+    const oldAuth = makeState().auth;
+    const bobSession = {
+      token: "token-bob",
+      serverUrl: "https://desk.example",
+      user: { username: "bob" },
+    };
+    saveAuthSession(bobSession);
+    harness.storage.set("nndesk_web_ed25519_sk_v1", "new-browser-key");
+    const calls = [];
+    await withFetch((url, init) => {
+      calls.push({ method: init.method, auth: init.headers.Authorization });
+      return Promise.resolve(jsonResponse({ status: "ok" }));
+    }, async () => {
+      const stale = await logoutAccount(oldAuth.serverUrl, oldAuth.token, "shared-node", {
+        isStillCurrent: () => false,
+      });
+      assert.equal(stale.unbindStatus, "skipped");
+      assert.equal(stale.endpointId, "");
+      assert.equal(stale.logoutStatus, "revoked");
+      assert.equal(harness.storage.get("nndesk_web_ed25519_sk_v1"), "new-browser-key");
+      assert.deepEqual(calls.map((call) => call.method), ["POST"]);
+
+      // 无冲突且代次仍有效的常规单一会话登出必须保留原有 DELETE 行为。
+      harness.storage.delete(AUTH_SESSION_KEY);
+      harness.storage.set("nndesk_web_ed25519_sk_v1", "normal-old-key");
+      const normal = await logoutAccount(oldAuth.serverUrl, oldAuth.token, "shared-node", {
+        isStillCurrent: () => true,
+      });
+      assert.equal(normal.unbindStatus, "unbound");
+      assert.equal(normal.logoutStatus, "revoked");
+      assert.equal(harness.storage.has("nndesk_web_ed25519_sk_v1"), false);
+    });
+    assert.deepEqual(calls.map((call) => call.method), ["POST", "DELETE", "POST"]);
+  });
+});
+
+test("R3 LOGOUT 严格区分 status ok、HTML 和 status failed", async () => {
+  const variants = [
+    { name: "ok", expected: "revoked", response: () => jsonResponse({ status: "ok" }) },
+    { name: "html", expected: "failed", response: () => htmlResponse() },
+    { name: "failed", expected: "failed", response: () => jsonResponse({ status: "failed" }) },
+  ];
+  for (const variant of variants) {
+    await withHarness(async () => {
+      const auth = makeState().auth;
+      const calls = [];
+      await withFetch((url, init) => {
+        calls.push({ url, method: init.method, auth: init.headers.Authorization });
+        return Promise.resolve(variant.response());
+      }, async () => {
+        const result = await logoutAccount(auth.serverUrl, auth.token, "", {
+          rotateIdentity: false,
+        });
+        assert.equal(result.unbindStatus, "skipped");
+        assert.equal(result.logoutStatus, variant.expected, variant.name);
+        if (variant.expected === "failed") {
+          assert.equal(result.logoutError?.unconfirmed, true, variant.name);
+          assert.match(formatLogoutResultMessage(result), /账号吊销未确认/);
+        }
+      });
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].method, "POST");
+      assert.equal(calls[0].auth, "Bearer token-a");
+    });
+  }
 });

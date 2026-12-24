@@ -152,6 +152,26 @@ test("B5 合法 DeviceView、DELETE status ok/204 正常成功，错误 endpoint
   });
 });
 
+test("N1 PATCH EndpointId 按服务端小写归一化规则比较", async () => {
+  await withHarness(async () => {
+    await withFetch((url) => {
+      assert.match(url, /\/api\/v1\/devices\/HOST-1$/);
+      return Promise.resolve(
+        jsonResponse(makeDeviceView({ endpoint_id: "host-1", name: "Mixed Case" }))
+      );
+    }, async () => {
+      const record = await patchDevice(
+        "https://desk.example",
+        "token-a",
+        "HOST-1",
+        { name: "Mixed Case" }
+      );
+      assert.equal(record.endpoint_id, "host-1");
+      assert.equal(record.name, "Mixed Case");
+    });
+  });
+});
+
 test("Release workflow 使用通配符运行全部 JS 测试", () => {
   const release = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
   assert.match(release, /node --test tests\/\*\.mjs/);

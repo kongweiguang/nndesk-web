@@ -1,7 +1,11 @@
 // @author kongweiguang
 // 登出编排：先解析旧浏览器身份，再分别执行设备解绑与账号吊销并返回真实结果。
 
-import { apiFetch, deleteDevice } from "./api_http.js";
+import {
+  apiFetch,
+  createUnconfirmedResponseError,
+  deleteDevice,
+} from "./api_http.js";
 import {
   authSessionMatches,
   clearAuthSessionIfMatching,
@@ -12,14 +16,14 @@ import {
 /**
  * 退出登录并分别报告设备解绑与账号吊销结果。
  *
- * 设计约束：旧 EndpointId 必须在浏览器身份轮换前解析；DELETE 失败不阻断 POST 吊销，
- * 无法解析身份时明确返回 skipped。本地会话只按旧 Token 条件清理，迟到响应绝不删除新账号。
+ * 设计约束：旧 EndpointId 必须在浏览器身份轮换前解析，解析后重新核验存储冲突与调用方代次；
+ * 上下文失效时跳过密钥轮换和 DELETE，但旧 Token 的 POST 吊销仍独立执行并严格校验响应。
  */
 export async function logoutAccount(
   baseUrl,
   token,
   endpointId = "",
-  { rotateIdentity = true, resolveEndpointId = null } = {}
+  { rotateIdentity = true, resolveEndpointId = null, isStillCurrent = null } = {}
 ) {
   const savedSession = loadAuthSession();
   const savedSessionMatches = authSessionMatches(savedSession, baseUrl, token);
@@ -42,8 +46,12 @@ export async function logoutAccount(
     }
   }
 
-  // 解析身份期间其他标签页可能已登录新账号；出现冲突会话时保留其浏览器密钥。
-  if (rotateIdentity && !hasConflictingAuthSession(baseUrl, token)) {
+  // 解析完成后（已知 EndpointId 则立即）统一重新核验：新会话或新代次接管时，旧登出不得轮换密钥或删除节点。
+  const canUseBrowserIdentity =
+    !hasConflictingAuthSession(baseUrl, token) &&
+    (typeof isStillCurrent !== "function" || Boolean(isStillCurrent()));
+  if (!canUseBrowserIdentity) resolvedEndpointId = "";
+  if (rotateIdentity && canUseBrowserIdentity) {
     try {
       localStorage.removeItem("nndesk_web_ed25519_sk_v1");
     } catch {}
@@ -57,7 +65,7 @@ export async function logoutAccount(
     logoutStatus: token ? "failed" : "skipped",
     logoutError: null,
   };
-  if (token && resolvedEndpointId) {
+  if (token && resolvedEndpointId && canUseBrowserIdentity) {
     try {
       await deleteDevice(baseUrl, token, resolvedEndpointId, { allowNotFound: true });
       result.unbindStatus = "unbound";
@@ -70,7 +78,16 @@ export async function logoutAccount(
   }
   if (token) {
     try {
-      await apiFetch(baseUrl, "/api/v1/auth/logout", { method: "POST", token });
+      const { data, status } = await apiFetch(baseUrl, "/api/v1/auth/logout", {
+        method: "POST",
+        token,
+        strictJson: true,
+        allowNoContent: true,
+        withResponse: true,
+      });
+      if (status !== 204 && data?.status !== "ok") {
+        throw createUnconfirmedResponseError("LOGOUT 响应不符合账号吊销确认契约", status);
+      }
       result.logoutStatus = "revoked";
     } catch (err) {
       result.logoutStatus = "failed";
