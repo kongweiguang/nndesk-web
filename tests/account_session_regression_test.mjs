@@ -234,7 +234,13 @@ test("B3 登录成功进入后续同步前立即清空密码", async () => {
         submit: harness.elements.get("btn-acc-submit"),
         toggle: harness.elements.get("btn-acc-toggle-mode"),
       },
-      api: { loginAccount: async () => ({ token: "token-a" }) },
+      api: {
+        loginAccount: async () => ({
+          token: "token-a",
+          expires_at: "2030-01-01T00:00:00Z",
+          user: { id: "user-a", username: "alice" },
+        }),
+      },
       onAuthenticated: () => {
         authenticated.resolve();
         return finishSync.promise;

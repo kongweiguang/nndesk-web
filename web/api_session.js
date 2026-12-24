@@ -12,10 +12,19 @@ export function normalizeServerBase(rawUrl) {
   return typeof window !== "undefined" ? window.location.origin : "";
 }
 
+/** 安全读取认证存储原文；存储不可用时返回 null，供提交前后精确比较。 */
+export function readRawAuthSession() {
+  try {
+    return localStorage.getItem(AUTH_SESSION_KEY);
+  } catch {
+    return null;
+  }
+}
+
 /** 读取已登录的账号 Bearer Token 会话；损坏或不可用的存储按未登录处理。 */
 export function loadAuthSession() {
   try {
-    const raw = localStorage.getItem(AUTH_SESSION_KEY);
+    const raw = readRawAuthSession();
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
@@ -28,6 +37,24 @@ export function saveAuthSession(session) {
     if (session) localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(session));
     else localStorage.removeItem(AUTH_SESSION_KEY);
   } catch {}
+}
+
+/**
+ * 仅在认证存储原文未被其他会话替换时写入新会话。
+ * 即使 storage 事件尚未送达也能阻止迟到认证响应覆盖 Bob；写入失败同样返回 saved:false，绝不谎报成功。
+ */
+export function saveAuthSessionIfUnchanged(expectedRawSession, nextSession) {
+  const currentRaw = readRawAuthSession();
+  const currentSession = loadAuthSession();
+  if (currentRaw !== expectedRawSession && Boolean(currentSession?.token)) {
+    return { saved: false, currentSession };
+  }
+  try {
+    localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(nextSession));
+    return { saved: true, currentSession: nextSession };
+  } catch {
+    return { saved: false, currentSession };
+  }
 }
 
 /** 判断持久化会话是否仍属于调用方捕获的旧账号，URL 归一化后 Token 必须严格一致。 */

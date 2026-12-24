@@ -2,7 +2,11 @@
 // nnDesk Server `/api/v1/*` 账号与设备目录客户端：支持同源自动发现、账号登录注册、
 // 浏览器主控节点注册（以 `role = "controller"` 写入同账号免 PIN 信任白名单）与在线心跳。
 
-import { apiFetch, normalizeDeviceRecord } from "./api_http.js";
+import {
+  apiFetch,
+  createUnconfirmedResponseError,
+  normalizeDeviceRecord,
+} from "./api_http.js";
 import { normalizeServerBase, saveAuthSession } from "./api_session.js";
 
 // 保持既有 api.js 导出面不变，具体实现按存储、HTTP 和登出职责拆分，避免循环依赖。
@@ -11,7 +15,9 @@ export {
   clearAuthSessionIfMatching,
   loadAuthSession,
   normalizeServerBase,
+  readRawAuthSession,
   saveAuthSession,
+  saveAuthSessionIfUnchanged,
 } from "./api_session.js";
 export { createApiAbortError, deleteDevice, patchDevice } from "./api_http.js";
 export { logoutAccount } from "./api_logout.js";
@@ -239,12 +245,32 @@ export async function probeServerHealth(baseUrl) {
   };
 }
 
-/** 将认证响应用一处构造为持久化会话，避免 API 默认提交与控制器延迟提交的字段漂移。 */
+/**
+ * 将认证响应用一处校验并构造为持久化会话，字段与服务端 AuthResponse 对齐。
+ * 无论 API 是否立即持久化都执行校验，避免 persist:false 成为畸形响应的旁路。
+ */
 export function createAuthSession(baseUrl, res) {
+  const token = typeof res?.token === "string" ? res.token.trim() : "";
+  const expiresAt = typeof res?.expires_at === "string" ? res.expires_at.trim() : "";
+  const user = res?.user;
+  const username = typeof user?.username === "string" ? user.username.trim() : "";
+  if (
+    !token ||
+    !expiresAt ||
+    !user ||
+    typeof user !== "object" ||
+    Array.isArray(user) ||
+    !username
+  ) {
+    throw createUnconfirmedResponseError(
+      "认证响应必须包含非空 token、expires_at 和 user.username",
+      200
+    );
+  }
   return {
-    token: res?.token,
-    expiresAt: res?.expires_at,
-    user: res?.user,
+    token,
+    expiresAt,
+    user: { ...user, username },
     serverUrl: normalizeServerBase(baseUrl),
   };
 }
@@ -263,8 +289,10 @@ export async function loginAccount(
     method: "POST",
     body: { username: username.trim(), password },
     signal,
+    strictJson: true,
   });
-  if (persist) saveAuthSession(createAuthSession(baseUrl, res));
+  const session = createAuthSession(baseUrl, res);
+  if (persist) saveAuthSession(session);
   return res;
 }
 
@@ -282,8 +310,10 @@ export async function registerAccount(
     method: "POST",
     body,
     signal,
+    strictJson: true,
   });
-  if (persist) saveAuthSession(createAuthSession(baseUrl, res));
+  const session = createAuthSession(baseUrl, res);
+  if (persist) saveAuthSession(session);
   return res;
 }
 

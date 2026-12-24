@@ -64,7 +64,7 @@ function createApiAbortContext(signal, timeoutMs) {
 
 /** 构造操作“结果未确认”错误，调用层据此保留快照、重新同步或如实标记失败。 */
 export function createUnconfirmedResponseError(detail, status = 0) {
-  const err = new Error(`操作结果未确认，正在重新同步核实：${detail}`);
+  const err = new Error(`操作结果未确认：${detail}`);
   err.code = "invalid_response";
   err.status = status;
   err.unconfirmed = true;

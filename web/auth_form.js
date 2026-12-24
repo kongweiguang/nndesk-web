@@ -6,8 +6,9 @@ import {
   loginAccount,
   normalizeServerBase,
   probeServerHealth,
+  readRawAuthSession,
   registerAccount,
-  saveAuthSession,
+  saveAuthSessionIfUnchanged,
 } from "./api.js";
 
 const INVITE_LABEL_REQUIRED = "邀请码（必填，请联系管理员或查看服务端 INVITE_CODE）";
@@ -27,6 +28,7 @@ export class AccountAuthController {
     timers = globalThis,
     onServerChosen = null,
     onAuthenticated = null,
+    onExternalSessionChange = null,
   }) {
     this.state = state;
     this.el = elements;
@@ -35,6 +37,7 @@ export class AccountAuthController {
     this.timers = timers;
     this.onServerChosen = onServerChosen;
     this.onAuthenticated = onAuthenticated;
+    this.onExternalSessionChange = onExternalSessionChange;
     this.authSubmitting = false;
     this.authSubmitGen = 0;
     this.authAbortController = null;
@@ -462,6 +465,8 @@ export class AccountAuthController {
       }
     }
 
+    // 在请求前捕获存储原文；即使之后 storage 事件尚未送达，也能检测其他标签页已经写入的新会话。
+    const rawSessionAtSubmit = readRawAuthSession();
     this.clearError();
     const gen = ++this.authSubmitGen;
     this.authAbortController?.abort();
@@ -496,7 +501,32 @@ export class AccountAuthController {
       }
 
       if (!this.isCurrentSubmission(gen, mode, serverUrl) || signal.aborted) return;
-      saveAuthSession(createAuthSession(serverUrl, response));
+      let nextSession;
+      try {
+        nextSession = createAuthSession(serverUrl, response);
+      } catch (err) {
+        if (this.isCurrentSubmission(gen, mode, serverUrl) && !signal.aborted) {
+          this.handleAuthError(err, { operation, serverUrl, mode });
+        }
+        return;
+      }
+      const { saved, currentSession } = saveAuthSessionIfUnchanged(
+        rawSessionAtSubmit,
+        nextSession
+      );
+      if (!saved) {
+        // 存储已被外部会话接管：不清除新会话，也不触发旧账号的 onAuthenticated。
+        if (this.el.password) this.el.password.value = "";
+        this.clearError();
+        try {
+          await this.onExternalSessionChange?.(currentSession);
+        } catch (err) {
+          if (this.isCurrentSubmission(gen, mode, serverUrl) && !signal.aborted) {
+            this.showError(`外部账号会话同步失败：${err?.message || err}`);
+          }
+        }
+        return;
+      }
       // 认证成功即清除秘密草稿，后续同步耗时或失败都不再让密码滞留在隐藏表单中。
       if (this.el.password) this.el.password.value = "";
       if (mode) this.clearInviteDraft();

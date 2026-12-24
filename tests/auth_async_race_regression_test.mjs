@@ -1,5 +1,5 @@
 // @author kongweiguang
-// R1 认证异步竞态回归：迟到登录/注册响应不得覆盖其他标签页已经接管的会话、存储与 UI。
+// R1/R1.1/N2 认证回归：迟到响应、存储原文竞争、重复事件幂等与成功响应必填字段。
 
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -13,8 +13,9 @@ import {
   saveAuthSession,
 } from "../web/api.js";
 import { AccountAuthController } from "../web/auth_form.js";
-import { wireAuthStorageEvents } from "../web/ui_console.js";
+import { convergeAuthSession, wireAuthStorageEvents } from "../web/ui_console.js";
 import {
+  currentSessionGeneration,
   registerAccountSessionResetHandler,
   renderAccountSession,
   stopAccountSyncTimer,
@@ -48,7 +49,7 @@ registerHooks({
  * 执行一个完整的迟到认证竞态。适配器故意不转发 AbortSignal，强制证明控制器自身的
  * persist:false、提交代次和 signal 二次校验共同有效，而不是只依赖底层 fetch 被中止。
  */
-async function verifyDelayedAuthenticationRace(mode) {
+async function verifyDelayedAuthenticationRace(mode, { deferStorageEvent = false } = {}) {
   await withHarness(async (harness) => {
     const isRegister = mode === "register";
     const state = makeState({
@@ -69,6 +70,9 @@ async function verifyDelayedAuthenticationRace(mode) {
     let requestOptions = null;
     let authenticatedCalls = 0;
     let submitPromise = null;
+    const syncCalls = { register: 0, list: 0 };
+    const toasts = [];
+    const showToast = (message) => toasts.push(message);
 
     const captureOptions = (options) => {
       requestOptions = options;
@@ -102,6 +106,8 @@ async function verifyDelayedAuthenticationRace(mode) {
           });
         },
       },
+      onExternalSessionChange: (currentSession) =>
+        convergeAuthSession(state, currentSession, showToast),
       onAuthenticated: () => {
         authenticatedCalls += 1;
         // 与生产入口一致，从最新存储恢复内存和账号 UI；若旧响应落库，三处断言都会失败。
@@ -112,7 +118,7 @@ async function verifyDelayedAuthenticationRace(mode) {
     registerAccountSessionResetHandler(state, (_state, { resetAuthForm }) => {
       if (resetAuthForm) controller.resetForSession();
     });
-    const unwire = wireAuthStorageEvents(state, () => {});
+    const unwire = wireAuthStorageEvents(state, showToast);
     globalThis.__nndeskAuthRaceWasmIdentity = { endpoint_id: "bob-browser" };
 
     try {
@@ -122,6 +128,7 @@ async function verifyDelayedAuthenticationRace(mode) {
           return aliceResponse.promise;
         }
         if (url.endsWith("/api/v1/devices/register")) {
+          syncCalls.register += 1;
           assert.equal(init.headers.Authorization, "Bearer token-bob");
           return Promise.resolve(
             jsonResponse({
@@ -134,6 +141,7 @@ async function verifyDelayedAuthenticationRace(mode) {
           );
         }
         if (url.includes("/api/v1/devices?include_controllers=true")) {
+          syncCalls.list += 1;
           assert.equal(init.headers.Authorization, "Bearer token-bob");
           return Promise.resolve(
             jsonResponse({
@@ -151,17 +159,22 @@ async function verifyDelayedAuthenticationRace(mode) {
         await aliceStarted.promise;
         assert.equal(requestOptions.persist, false);
 
-        // Tab B 先写入并同步 Bob；当前页的 storage 监听会重置并中止 Alice 的提交。
         saveAuthSession(bobSession);
         tabB.auth = bobSession;
-        const events = await harness.window.dispatch("storage", {
-          key: AUTH_SESSION_KEY,
-          newValue: JSON.stringify(bobSession),
-        });
-        assert.deepEqual(events, [true]);
-        assert.equal(requestOptions.signal.aborted, true);
-        assert.equal(state.auth.token, "token-bob");
-        assert.equal(harness.elements.get("account-label").textContent, "bob");
+        if (!deferStorageEvent) {
+          // 原 R1 分支：事件先送达，提交代次与 AbortSignal 负责拒绝 Alice。
+          const events = await harness.window.dispatch("storage", {
+            key: AUTH_SESSION_KEY,
+            newValue: JSON.stringify(bobSession),
+          });
+          assert.deepEqual(events, [true]);
+          assert.equal(requestOptions.signal.aborted, true);
+          assert.equal(state.auth.token, "token-bob");
+        } else {
+          // R1.1 分支：存储已经是 Bob，但事件尚未送达，提交仍处于当前状态。
+          assert.equal(requestOptions.signal.aborted, false);
+          assert.equal(state.auth, null);
+        }
 
         // 适配器未转发取消信号，因此 Alice 仍会返回；控制器必须在落库前拒绝它。
         aliceResponse.resolve(
@@ -173,18 +186,43 @@ async function verifyDelayedAuthenticationRace(mode) {
         );
         await submitPromise;
 
-        assert.equal(authenticatedCalls, 0);
-        assert.equal(state.auth.token, "token-bob");
-        assert.equal(tabB.auth.token, "token-bob");
-        assert.equal(JSON.parse(harness.storage.get(AUTH_SESSION_KEY)).token, "token-bob");
-        assert.equal(state.devices[0].endpoint_id, "host-bob");
-        assert.equal(harness.elements.get("account-label").textContent, "bob");
-        assert.equal(harness.elements.get("account-logged-in").hidden, false);
-        assert.equal(harness.elements.get("account-logged-out").hidden, true);
-        assert.equal(harness.elements.get("acc-password").value, "");
+        const assertBob = () => {
+          assert.equal(authenticatedCalls, 0);
+          assert.equal(state.auth.token, "token-bob");
+          assert.equal(tabB.auth.token, "token-bob");
+          assert.equal(JSON.parse(harness.storage.get(AUTH_SESSION_KEY)).token, "token-bob");
+          assert.equal(state.devices[0].endpoint_id, "host-bob");
+          assert.equal(harness.elements.get("account-label").textContent, "bob");
+          assert.equal(harness.elements.get("account-logged-in").hidden, false);
+          assert.equal(harness.elements.get("account-logged-out").hidden, true);
+          assert.equal(harness.elements.get("acc-password").value, "");
+        };
+        assertBob();
+
+        if (deferStorageEvent) {
+          // 迟到的重复 Bob 事件不得再次递增代次、同步设备或推送提示。
+          const generation = currentSessionGeneration(state);
+          const previousSyncCalls = { ...syncCalls };
+          const toastCount = toasts.length;
+          const delayedEvents = await harness.window.dispatch("storage", {
+            key: AUTH_SESSION_KEY,
+            newValue: JSON.stringify(bobSession),
+          });
+          assert.deepEqual(delayedEvents, [false]);
+          assert.equal(currentSessionGeneration(state), generation);
+          assert.deepEqual(syncCalls, previousSyncCalls);
+          assert.equal(toasts.length, toastCount);
+          assertBob();
+        }
       });
     } finally {
-      aliceResponse.resolve(jsonResponse({ token: "token-alice", user: { username: "alice" } }));
+      aliceResponse.resolve(
+        jsonResponse({
+          token: "token-alice",
+          expires_at: "2030-01-01T00:00:00Z",
+          user: { username: "alice" },
+        })
+      );
       if (submitPromise) await submitPromise;
       unwire();
       controller.destroy();
@@ -201,4 +239,57 @@ test("R1 延迟 login 在 Bob storage 事件后返回，内存、localStorage �
 
 test("R1 延迟 register 在 Bob storage 事件后返回，内存、localStorage 和 UI 全部保持 Bob", async () => {
   await verifyDelayedAuthenticationRace("register");
+});
+
+test("R1.1 延迟 login 在 Bob 已写入但事件未送达时返回，后续重复事件保持幂等", async () => {
+  await verifyDelayedAuthenticationRace("login", { deferStorageEvent: true });
+});
+
+test("R1.1 延迟 register 在 Bob 已写入但事件未送达时返回，后续重复事件保持幂等", async () => {
+  await verifyDelayedAuthenticationRace("register", { deferStorageEvent: true });
+});
+
+test("N2 HTTP 200 null 不写会话、不触发认证成功，并显示明确错误", async () => {
+  await withHarness(async (harness) => {
+    const existingSession = {
+      token: "token-bob",
+      serverUrl: "https://desk.example",
+      user: { username: "bob" },
+    };
+    saveAuthSession(existingSession);
+    const rawBefore = harness.storage.get(AUTH_SESSION_KEY);
+    const state = makeState({ auth: existingSession, registerMode: false });
+    let authenticatedCalls = 0;
+    const controller = new AccountAuthController({
+      state,
+      elements: {
+        serverUrl: harness.elements.get("acc-server-url"),
+        username: harness.elements.get("acc-username"),
+        password: harness.elements.get("acc-password"),
+        error: harness.elements.get("acc-error"),
+        submit: harness.elements.get("btn-acc-submit"),
+        toggle: harness.elements.get("btn-acc-toggle-mode"),
+        title: harness.elements.get("acc-form-title"),
+      },
+      onAuthenticated: () => {
+        authenticatedCalls += 1;
+      },
+    });
+    harness.elements.get("acc-server-url").value = "https://desk.example";
+    harness.elements.get("acc-username").value = "alice";
+    harness.elements.get("acc-password").value = "alice-secret";
+
+    await withFetch(() => Promise.resolve(jsonResponse(null)), async () => {
+      await controller.submit({ preventDefault() {} });
+    });
+
+    assert.equal(harness.storage.get(AUTH_SESSION_KEY), rawBefore);
+    assert.equal(state.auth, existingSession);
+    assert.equal(authenticatedCalls, 0);
+    assert.equal(harness.elements.get("acc-error").hidden, false);
+    assert.match(harness.elements.get("acc-error").textContent, /认证响应/);
+    assert.match(harness.elements.get("acc-error").textContent, /token/);
+    assert.equal(controller.authSubmitting, false);
+    controller.destroy();
+  });
 });

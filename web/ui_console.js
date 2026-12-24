@@ -216,13 +216,11 @@ export async function logoutCurrentAccount(
 }
 
 /**
- * 同步其他标签页最新认证存储：先比较旧/新会话，再递增本页代次、中止请求并重置 UI。
- * 新账号会立即重新同步；存储清空则复用统一登出恢复路径，且此函数不反向改写 localStorage。
+ * 将页面收敛到指定外部会话；相同 Token/服务器重复通知直接返回，保证延迟或重复 storage 事件幂等。
+ * 新账号立即重新同步，存储清空则复用统一登出恢复路径，且此函数不反向改写 localStorage。
  */
-export async function handleAuthStorageChange(state, event, showToast) {
-  if (event?.key !== AUTH_SESSION_KEY && event?.key !== null) return false;
+export async function convergeAuthSession(state, stored, showToast) {
   const previousAuth = state.auth;
-  const stored = loadAuthSession();
   const nextAuth = stored?.token ? stored : null;
   const sameSession =
     Boolean(previousAuth?.token) === Boolean(nextAuth?.token) &&
@@ -253,6 +251,12 @@ export async function handleAuthStorageChange(state, event, showToast) {
     renderDevices(state);
   }
   return true;
+}
+
+/** storage 事件只负责读取最新存储，具体收敛与认证响应检测到的外部会话共用同一入口。 */
+export async function handleAuthStorageChange(state, event, showToast) {
+  if (event?.key !== AUTH_SESSION_KEY && event?.key !== null) return false;
+  return convergeAuthSession(state, loadAuthSession(), showToast);
 }
 
 /** 注册跨标签页认证存储监听，返回解绑函数；事件处理 Promise 统一捕获，避免后台 unhandled rejection。 */
@@ -417,6 +421,8 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
       state.settings = saveServerSettings({ serverUrl: server });
       $("set-server-url").value = server;
     },
+    onExternalSessionChange: (currentSession) =>
+      convergeAuthSession(state, currentSession, showToast),
     onAuthenticated: async () => {
       state.auth = loadAuthSession();
       const generation = advanceAuthGeneration(state);
