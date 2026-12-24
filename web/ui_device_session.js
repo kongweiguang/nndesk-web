@@ -1,7 +1,10 @@
 // @author kongweiguang
 // 账号会话代次、变更版本与请求取消控制：保证旧账号或过期列表响应无法覆盖当前状态。
 
-import { clearAuthSessionIfMatching } from "./api.js";
+import {
+  clearAuthSessionIfMatching,
+  clearAuthSessionIfMatchingLocked,
+} from "./api.js";
 import { clearAccountDeviceSnapshot, switchConsoleView } from "./ui_devices.js";
 
 const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
@@ -217,10 +220,13 @@ export function expireCurrentAuth(state, expectedGeneration, expiredAuth, showTo
   if (state.auth?.token !== expiredAuth?.token) return false;
 
   state.auth = null;
-  clearAuthSessionIfMatching(
-    expiredAuth?.serverUrl || state.settings?.serverUrl || "",
-    expiredAuth?.token
-  );
+  const serverUrl = expiredAuth?.serverUrl || state.settings?.serverUrl || "";
+  // UI 必须同步恢复；有锁时仅持久化清理异步排队，绝不把设备同步或网络请求放进锁内。
+  if (typeof navigator !== "undefined" && typeof navigator.locks?.request === "function") {
+    void clearAuthSessionIfMatchingLocked(serverUrl, expiredAuth?.token);
+  } else {
+    clearAuthSessionIfMatching(serverUrl, expiredAuth?.token);
+  }
   advanceAuthGeneration(state);
   restoreLoggedOutSession(state);
   if (typeof showToast === "function") showToast("登录已过期，请重新登录");

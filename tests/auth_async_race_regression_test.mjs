@@ -7,6 +7,8 @@ import test from "node:test";
 
 import {
   AUTH_SESSION_KEY,
+  AUTH_SESSION_LOCK_NAME,
+  commitAuthSessionIfUnchanged,
   loadAuthSession,
   loginAccount as loginAccountRequest,
   registerAccount as registerAccountRequest,
@@ -21,8 +23,11 @@ import {
   stopAccountSyncTimer,
 } from "../web/ui_device_session.js";
 import {
+  createLockController,
+  createMemoryWebLocks,
   deferred,
   jsonResponse,
+  makeAuthResponse,
   makeDeviceView,
   makeState,
   withFetch,
@@ -290,6 +295,183 @@ test("N2 HTTP 200 null 不写会话、不触发认证成功，并显示明确错
     assert.match(harness.elements.get("acc-error").textContent, /认证响应/);
     assert.match(harness.elements.get("acc-error").textContent, /token/);
     assert.equal(controller.authSubmitting, false);
+    controller.destroy();
+  });
+});
+
+test("R1.1 Web Locks 同快照并发提交仅首个保存，第二个返回 conflict 且单次读取", async () => {
+  await withHarness(async (harness) => {
+    const initial = { token: "token-initial", serverUrl: "https://desk.example", user: { username: "initial" } };
+    saveAuthSession(initial);
+    const expectedRaw = harness.storage.get(AUTH_SESSION_KEY);
+    const locks = createMemoryWebLocks();
+    globalThis.navigator.locks = { request: locks.request };
+    const originalGet = globalThis.localStorage.getItem;
+    let reads = 0;
+    globalThis.localStorage.getItem = (key) => {
+      if (key === AUTH_SESSION_KEY) reads += 1;
+      return originalGet(key);
+    };
+    const alice = { token: "token-alice", serverUrl: "https://desk.example", user: { username: "alice" } };
+    const bob = { token: "token-bob", serverUrl: "https://desk.example", user: { username: "bob" } };
+
+    const [first, second] = await Promise.all([
+      commitAuthSessionIfUnchanged(expectedRaw, alice),
+      commitAuthSessionIfUnchanged(expectedRaw, bob),
+    ]);
+    assert.equal(first.reason, "saved");
+    assert.equal(second.reason, "conflict");
+    assert.equal(second.currentSession.token, "token-alice");
+    assert.equal(reads, 2);
+    assert.equal(loadAuthSession().token, "token-alice");
+    assert.equal(locks.maxActive, 1);
+  });
+});
+
+test("R1.1 Web Locks login 与 register 并发提交后存储和两页内存归属一致", async () => {
+  await withHarness(async () => {
+    const locks = createMemoryWebLocks();
+    globalThis.navigator.locks = { request: locks.request };
+    const events = { authenticated: 0, external: 0, current: null };
+    const login = createLockController("login", makeAuthResponse("token-login", "alice"), {
+      onAuthenticated: () => {
+        events.authenticated += 1;
+        login.state.auth = loadAuthSession();
+      },
+      onExternalSessionChange: (current) => {
+        events.external += 1;
+        events.current = current;
+        login.state.auth = current;
+      },
+    });
+    const register = createLockController("register", makeAuthResponse("token-register", "bob"), {
+      onAuthenticated: () => {
+        events.authenticated += 1;
+        register.state.auth = loadAuthSession();
+      },
+      onExternalSessionChange: (current) => {
+        events.external += 1;
+        events.current = current;
+        register.state.auth = current;
+      },
+    });
+
+    await Promise.all([
+      login.controller.submit({ preventDefault() {} }),
+      register.controller.submit({ preventDefault() {} }),
+    ]);
+    const stored = loadAuthSession();
+    assert.ok(["token-login", "token-register"].includes(stored.token));
+    assert.equal(events.authenticated, 1);
+    assert.equal(events.external, 1);
+    assert.equal(events.current.token, stored.token);
+    assert.equal(login.state.auth.token, stored.token);
+    assert.equal(register.state.auth.token, stored.token);
+    assert.equal(locks.maxActive, 1);
+  });
+});
+
+test("R1.1 Web Locks 旧提交等待锁时 resetForSession 使 shouldCommit 返回 stale", async () => {
+  await withHarness(async (harness) => {
+    const initial = { token: "token-initial", serverUrl: "https://desk.example", user: { username: "initial" } };
+    saveAuthSession(initial);
+    const expectedRaw = harness.storage.get(AUTH_SESSION_KEY);
+    const commitQueued = deferred();
+    let requestCount = 0;
+    const locks = createMemoryWebLocks({
+      onRequest: () => {
+        requestCount += 1;
+        if (requestCount === 2) commitQueued.resolve();
+      },
+    });
+    globalThis.navigator.locks = { request: locks.request };
+    const holderStarted = deferred();
+    const releaseHolder = deferred();
+    const holder = locks.request(AUTH_SESSION_LOCK_NAME, async () => {
+      holderStarted.resolve();
+      await releaseHolder.promise;
+    });
+    await holderStarted.promise;
+
+    const { controller } = createLockController("login", makeAuthResponse("token-alice", "alice"));
+    const generation = controller.authSubmitGen;
+    const mode = controller.state.registerMode;
+    const serverUrl = controller.currentServerUrl();
+    const signal = controller.authAbortController?.signal;
+    const originalGet = globalThis.localStorage.getItem;
+    let reads = 0;
+    globalThis.localStorage.getItem = (key) => {
+      if (key === AUTH_SESSION_KEY) reads += 1;
+      return originalGet(key);
+    };
+    const pending = commitAuthSessionIfUnchanged(
+      expectedRaw,
+      { token: "token-alice", serverUrl: "https://desk.example", user: { username: "alice" } },
+      {
+        shouldCommit: () =>
+          controller.isCurrentSubmission(generation, mode, serverUrl) &&
+          (!signal || !signal.aborted),
+      }
+    );
+    await commitQueued.promise;
+    controller.resetForSession();
+    releaseHolder.resolve();
+    const result = await pending;
+    await holder;
+
+    assert.equal(result.reason, "stale");
+    assert.equal(result.currentSession.token, "token-initial");
+    assert.equal(reads, 1);
+    assert.equal(harness.storage.get(AUTH_SESSION_KEY), expectedRaw);
+    assert.equal(locks.maxActive, 1);
+  });
+});
+
+test("N3 QuotaExceededError 显示明确存储错误，不触发成功或外部会话收敛", async () => {
+  await withHarness(async (harness) => {
+    const locks = createMemoryWebLocks();
+    globalThis.navigator.locks = { request: locks.request };
+    const existing = { token: "token-bob", serverUrl: "https://desk.example", user: { username: "bob" } };
+    saveAuthSession(existing);
+    const rawBefore = harness.storage.get(AUTH_SESSION_KEY);
+    let authenticated = 0;
+    let external = 0;
+    const { controller, state, elements } = createLockController(
+      "login",
+      makeAuthResponse("token-alice", "alice"),
+      {
+        onAuthenticated: () => {
+          authenticated += 1;
+        },
+        onExternalSessionChange: () => {
+          external += 1;
+        },
+      }
+    );
+    state.auth = existing;
+    const originalSet = globalThis.localStorage.setItem;
+    globalThis.localStorage.setItem = (key, value) => {
+      if (key === AUTH_SESSION_KEY) {
+        const error = new Error("quota exceeded");
+        error.name = "QuotaExceededError";
+        throw error;
+      }
+      return originalSet(key, value);
+    };
+
+    await controller.submit({ preventDefault() {} });
+    assert.equal(authenticated, 0);
+    assert.equal(external, 0);
+    assert.equal(elements.error.hidden, false);
+    assert.equal(
+      elements.error.textContent,
+      "登录成功，但浏览器无法保存登录状态，请检查站点存储权限或清理存储空间"
+    );
+    assert.equal(elements.serverUrl.disabled, false);
+    assert.equal(harness.storage.get(AUTH_SESSION_KEY), rawBefore);
+    assert.equal(state.auth, existing);
+    assert.equal(controller.authSubmitting, false);
+    assert.equal(locks.maxActive, 1);
     controller.destroy();
   });
 });

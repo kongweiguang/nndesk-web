@@ -4,11 +4,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { AUTH_SESSION_KEY, logoutAccount, registerDevice, saveAuthSession } from "../web/api.js";
+import {
+  AUTH_SESSION_KEY,
+  clearAuthSessionIfMatchingLocked,
+  commitAuthSessionIfUnchanged,
+  loadAuthSession,
+  logoutAccount,
+  registerDevice,
+  saveAuthSession,
+} from "../web/api.js";
 import { formatLogoutResultMessage, logoutCurrentAccount } from "../web/ui_console.js";
 import { advanceAuthGeneration, stopAccountSyncTimer } from "../web/ui_device_session.js";
 import {
-  deferred, htmlResponse, jsonResponse, makeState, withFetch, withHarness,
+  createMemoryWebLocks, deferred, htmlResponse, jsonResponse, makeState, withFetch, withHarness,
 } from "./support/account_session_harness.mjs";
 
 test("B2 localEndpointId 为空时先解析旧身份再轮换密钥并解绑", async () => {
@@ -289,6 +297,50 @@ test("R3 LOGOUT 严格区分 status ok、HTML 和 status failed", async () => {
       assert.equal(calls.length, 1);
       assert.equal(calls[0].method, "POST");
       assert.equal(calls[0].auth, "Bearer token-a");
+    });
+  }
+});
+
+test("R1.1 Web Locks 旧账号清理与新账号提交双向并发均保留新会话", async () => {
+  for (const order of ["clear-first", "commit-first"]) {
+    await withHarness(async (harness) => {
+      const oldSession = {
+        token: "token-old",
+        serverUrl: "https://desk.example",
+        user: { username: "alice" },
+      };
+      saveAuthSession(oldSession);
+      const expectedRaw = harness.storage.get(AUTH_SESSION_KEY);
+      const nextSession = {
+        token: "token-new",
+        serverUrl: "https://desk.example",
+        user: { username: "bob" },
+      };
+      const locks = createMemoryWebLocks();
+      globalThis.navigator.locks = { request: locks.request };
+      const originalGet = globalThis.localStorage.getItem;
+      let reads = 0;
+      globalThis.localStorage.getItem = (key) => {
+        if (key === AUTH_SESSION_KEY) reads += 1;
+        return originalGet(key);
+      };
+
+      let clearPromise;
+      let commitPromise;
+      if (order === "clear-first") {
+        clearPromise = clearAuthSessionIfMatchingLocked("https://desk.example", "token-old");
+        commitPromise = commitAuthSessionIfUnchanged(expectedRaw, nextSession);
+      } else {
+        commitPromise = commitAuthSessionIfUnchanged(expectedRaw, nextSession);
+        clearPromise = clearAuthSessionIfMatchingLocked("https://desk.example", "token-old");
+      }
+      const [cleared, committed] = await Promise.all([clearPromise, commitPromise]);
+
+      assert.equal(committed.reason, "saved");
+      assert.equal(cleared, order === "clear-first");
+      assert.equal(reads, 2);
+      assert.equal(loadAuthSession().token, "token-new");
+      assert.equal(locks.maxActive, 1);
     });
   }
 });

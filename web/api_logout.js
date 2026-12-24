@@ -8,7 +8,7 @@ import {
 } from "./api_http.js";
 import {
   authSessionMatches,
-  clearAuthSessionIfMatching,
+  clearAuthSessionIfMatchingLocked,
   hasConflictingAuthSession,
   loadAuthSession,
 } from "./api_session.js";
@@ -35,7 +35,7 @@ export async function logoutAccount(
     ).trim();
   }
 
-  clearAuthSessionIfMatching(baseUrl, token);
+  await clearAuthSessionIfMatchingLocked(baseUrl, token);
   // 存储已属于新账号时不得用当前 WASM 身份猜测旧解绑目标，避免把新浏览器误报为已解绑。
   if (!resolvedEndpointId && !hasConflictAtStart && typeof resolveEndpointId === "function") {
     try {

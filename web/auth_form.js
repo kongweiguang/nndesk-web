@@ -2,13 +2,13 @@
 // 账号登录/注册表单控制器：注册策略探测、提交代次与双重提交防护、结构化错误恢复及 429 冷却倒计时。
 
 import {
+  commitAuthSessionIfUnchanged,
   createAuthSession,
   loginAccount,
   normalizeServerBase,
   probeServerHealth,
   readRawAuthSession,
   registerAccount,
-  saveAuthSessionIfUnchanged,
 } from "./api.js";
 
 const INVITE_LABEL_REQUIRED = "邀请码（必填，请联系管理员或查看服务端 INVITE_CODE）";
@@ -510,16 +510,21 @@ export class AccountAuthController {
         }
         return;
       }
-      const { saved, currentSession } = saveAuthSessionIfUnchanged(
-        rawSessionAtSubmit,
-        nextSession
-      );
-      if (!saved) {
+      const result = await commitAuthSessionIfUnchanged(rawSessionAtSubmit, nextSession, {
+        shouldCommit: () =>
+          this.isCurrentSubmission(gen, mode, serverUrl) && !signal.aborted,
+      });
+      if (result.reason === "stale") return;
+      if (result.reason === "storage_error") {
+        this.showError("登录成功，但浏览器无法保存登录状态，请检查站点存储权限或清理存储空间");
+        return;
+      }
+      if (result.reason === "conflict") {
         // 存储已被外部会话接管：不清除新会话，也不触发旧账号的 onAuthenticated。
         if (this.el.password) this.el.password.value = "";
         this.clearError();
         try {
-          await this.onExternalSessionChange?.(currentSession);
+          await this.onExternalSessionChange?.(result.currentSession);
         } catch (err) {
           if (this.isCurrentSubmission(gen, mode, serverUrl) && !signal.aborted) {
             this.showError(`外部账号会话同步失败：${err?.message || err}`);

@@ -1,6 +1,8 @@
 // @author kongweiguang
 // 会话回归测试支撑：可延迟 Response、事件化 fake DOM、共享存储与完整 DeviceView/状态工厂。
 
+import { AccountAuthController } from "../../web/auth_form.js";
+
 /** 构造可延迟完成的 Promise，用于断言网络返回前的同步 UI 状态。 */
 export function deferred() {
   let resolve;
@@ -10,6 +12,59 @@ export function deferred() {
     reject = rej;
   });
   return { promise, resolve, reject };
+}
+
+/**
+ * 构造按 lock name 真正串行化的内存 Web Locks 桩，并记录请求数、并发度与完成数。
+ * callbacks 可以 awaiting，后续请求必须等待前一回调结束，用于确定性验证锁等待和冲突分支。
+ */
+export function createMemoryWebLocks({ onRequest = null } = {}) {
+  const tails = new Map();
+  let active = 0;
+  let maxActive = 0;
+  let requests = 0;
+  let completed = 0;
+
+  const request = (name, callback) => {
+    requests += 1;
+    onRequest?.({ name, request: requests });
+    const previous = tails.get(name) || Promise.resolve();
+    const result = previous.catch(() => {}).then(async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      try {
+        return await callback({ name });
+      } finally {
+        active -= 1;
+        completed += 1;
+      }
+    });
+    const tail = result.then(
+      () => {},
+      () => {}
+    );
+    tails.set(name, tail);
+    tail.then(() => {
+      if (tails.get(name) === tail) tails.delete(name);
+    });
+    return result;
+  };
+
+  return {
+    request,
+    get active() {
+      return active;
+    },
+    get maxActive() {
+      return maxActive;
+    },
+    get requests() {
+      return requests;
+    },
+    get completed() {
+      return completed;
+    },
+  };
 }
 
 /** 构造最小 JSON Response 替身。 */
@@ -340,4 +395,39 @@ export function makeState(overrides = {}) {
     registerPolicy: "unknown",
     ...overrides,
   };
+}
+
+/** 构造符合 AuthResponse 的并发测试响应。 */
+export function makeAuthResponse(token, username) {
+  return {
+    token,
+    expires_at: "2030-01-01T00:00:00Z",
+    user: { id: `id-${username}`, username },
+  };
+}
+
+/** 构造无设备同步副作用的轻量认证控制器，专用于存储锁和提交结果测试。 */
+export function createLockController(mode, response, callbacks = {}) {
+  const state = makeState({
+    auth: null,
+    registerMode: mode === "register",
+    registerPolicy: mode === "register" ? "open" : "unknown",
+  });
+  const controller = new AccountAuthController({
+    state,
+    elements: {
+      serverUrl: { value: "https://desk.example" },
+      username: { value: "alice" },
+      password: { value: "secret" },
+      error: { hidden: true, textContent: "" },
+      submit: { disabled: false, textContent: "", title: "" },
+      toggle: { disabled: false, textContent: "" },
+    },
+    api: {
+      loginAccount: async () => response,
+      registerAccount: async () => response,
+    },
+    ...callbacks,
+  });
+  return { controller, state, elements: controller.el };
 }

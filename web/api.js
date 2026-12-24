@@ -12,12 +12,18 @@ import { normalizeServerBase, saveAuthSession } from "./api_session.js";
 // 保持既有 api.js 导出面不变，具体实现按存储、HTTP 和登出职责拆分，避免循环依赖。
 export {
   AUTH_SESSION_KEY,
+  AUTH_SESSION_LOCK_NAME,
   clearAuthSessionIfMatching,
+  clearAuthSessionIfMatchingLocked,
+  commitAuthSessionCore,
+  commitAuthSessionIfUnchanged,
   loadAuthSession,
   normalizeServerBase,
+  parseRawAuthSession,
   readRawAuthSession,
   saveAuthSession,
   saveAuthSessionIfUnchanged,
+  withAuthSessionLock,
 } from "./api_session.js";
 export { createApiAbortError, deleteDevice, patchDevice } from "./api_http.js";
 export { logoutAccount } from "./api_logout.js";

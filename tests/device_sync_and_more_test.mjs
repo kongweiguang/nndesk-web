@@ -251,14 +251,19 @@ test("迟到的旧账号登出响应不会清除随后登录的新会话", async
     },
   });
   let finishDeviceUnlink;
+  let markDeviceUnlinkStarted;
+  const deviceUnlinkStarted = new Promise((resolve) => { markDeviceUnlinkStarted = resolve; });
   await withFetch((url) => {
     if (url.endsWith("/api/v1/devices/old-browser")) {
+      markDeviceUnlinkStarted();
       return new Promise((resolve) => { finishDeviceUnlink = resolve; });
     }
     return Promise.resolve(jsonResponse({ status: "ok" }));
   }, async () => {
     try {
       const logout = logoutAccount("https://desk.example", "token-a", "old-browser");
+      // 等存储锁清理完成且 DELETE 已发起，再模拟新登录，保持原有在途竞态语义。
+      await deviceUnlinkStarted;
       storage.set("nndesk_web_auth_session_v1", JSON.stringify({ token: "token-b" }));
       storage.set("nndesk_web_ed25519_sk_v1", "new-browser-key");
       finishDeviceUnlink(jsonResponse({ status: "ok" }));
