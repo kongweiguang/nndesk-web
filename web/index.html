@@ -32,7 +32,7 @@
     </header>
 
     <div class="console-body">
-      <!-- 228px 纯净左侧导航栏（快速连接 + 可折叠我的设备列表） -->
+      <!-- 228px 纯净左侧导航栏（快速连接、我的设备与可折叠更多列表） -->
       <aside class="sidebar">
         <button type="button" class="nav-item active" data-nav="assist">
           <svg class="nav-icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 11.5l3-3M6.8 9.2l-1.6 1.6a3 3 0 0 0 4.2 4.2L11 13.4M13.2 10.8l1.6-1.6a3 3 0 0 0-4.2-4.2L9 6.6"/></svg>
@@ -48,6 +48,16 @@
           </button>
         </div>
         <div id="sidebar-device-list" class="sidebar-device-list"></div>
+        <div class="nav-group-head more-group-head">
+          <button type="button" id="btn-more-toggle" class="nav-group-btn" aria-expanded="false" aria-controls="sidebar-more-list">
+            <span>更多</span>
+            <span class="nav-group-meta">
+              <span id="more-devices-count" class="mono">1</span>
+              <svg id="more-chevron" class="chevron collapsed" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.5L8 10l3.5-3.5"/></svg>
+            </span>
+          </button>
+        </div>
+        <div id="sidebar-more-list" class="sidebar-more-list" hidden></div>
       </aside>
 
       <!-- 右侧主内容区（Apple HIG 精密工作台） -->
@@ -156,6 +166,31 @@
                   <span class="tool-card-arrow" aria-hidden="true">›</span>
                 </button>
               </div>
+            </div>
+
+            <div id="dev-info-pane" class="card device-info-pane" hidden>
+              <div class="device-info-head">
+                <div id="dev-info-os-slot" class="device-info-os-slot"></div>
+                <div class="device-info-heading">
+                  <div class="device-title-line">
+                    <h1 id="dev-info-title" class="device-title">主控端信息</h1>
+                    <span id="dev-info-role-badge" class="tag-soft">本机</span>
+                    <span id="dev-info-status-badge" class="status-badge"><span class="dot"></span>离线</span>
+                  </div>
+                  <p class="device-info-notice">此设备仅展示状态信息，不支持远程控制或设备操作</p>
+                </div>
+              </div>
+              <dl class="device-info-meta">
+                <div class="device-info-row"><dt>操作系统 / 平台</dt><dd id="dev-info-platform"></dd></div>
+                <div class="device-info-row"><dt>设备类型</dt><dd id="dev-info-kind"></dd></div>
+                <div class="device-info-row"><dt>在线状态</dt><dd id="dev-info-online"></dd></div>
+                <div id="dev-info-last-seen-row" class="device-info-row" hidden><dt>最近在线时间</dt><dd id="dev-info-last-seen"></dd></div>
+                <div class="device-info-row device-info-endpoint-row">
+                  <dt>EndpointId</dt>
+                  <dd><span id="dev-info-endpoint" class="mono"></span><button type="button" id="btn-dev-info-copy-ep" class="btn btn-sm">复制</button></dd>
+                </div>
+                <div id="dev-info-relay-row" class="device-info-row" hidden><dt>中继信息</dt><dd id="dev-info-relay" class="mono"></dd></div>
+              </dl>
             </div>
           </section>
 

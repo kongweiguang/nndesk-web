@@ -152,6 +152,24 @@ button, input, select { font-family: inherit; font-size: var(--text-sm); color: 
 .chevron { width: 13px; height: 13px; transition: transform var(--dur); }
 .chevron.collapsed { transform: rotate(-90deg); }
 .sidebar-device-list { display: flex; flex-direction: column; gap: 2px; }
+.sidebar-more-list { display: flex; flex-direction: column; gap: 2px; }
+.more-device-item {
+  width: 100%; min-width: 0; display: flex; align-items: center; gap: 7px; padding: 6px 8px;
+  border: 1px solid transparent; border-radius: var(--radius-ctrl); background: transparent; color: var(--fg);
+  text-align: left; cursor: pointer; font-size: var(--text-xs); transition: background var(--dur), border-color var(--dur);
+}
+.more-device-item:hover { background: var(--hover); }
+.more-device-item.selected { background: var(--selected); border-color: var(--border); }
+.more-device-item.offline { color: var(--muted); }
+.more-device-platform {
+  flex: 0 0 auto; padding: 1px 5px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  color: var(--muted); background: var(--surface-subtle); font-size: 10px; line-height: 1.45;
+}
+.more-device-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.more-local-pill {
+  flex: 0 0 auto; padding: 1px 6px; border-radius: 999px; background: var(--accent-soft);
+  color: var(--accent); font-size: 10px; line-height: 1.5;
+}
 .sidebar-hint-btn {
   width: 100%; padding: 7px 10px; border: none; background: transparent; text-align: left;
   font-size: var(--text-xs); color: var(--subtle); border-radius: var(--radius-ctrl); cursor: pointer;
@@ -203,6 +221,27 @@ button, input, select { font-family: inherit; font-size: var(--text-sm); color: 
 .device-title { margin: 0; font-size: var(--text-title); font-weight: 600; letter-spacing: -0.01em; }
 .device-summary { margin-top: 4px; font-size: var(--text-xs); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .device-command-cta { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.device-info-head { display: flex; align-items: flex-start; gap: 14px; }
+.device-info-os-slot { flex: 0 0 auto; }
+.device-info-platform-badge {
+  min-width: 56px; height: 34px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center;
+  border: 1px solid var(--border); border-radius: var(--radius-panel); background: var(--surface-subtle);
+  color: var(--muted); font-size: 11px; font-weight: 600;
+}
+.device-info-heading { flex: 1; min-width: 0; }
+.device-info-notice {
+  margin: 9px 0 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-ctrl);
+  background: var(--surface-subtle); color: var(--muted); font-size: var(--text-xs);
+}
+.device-info-meta { margin: 17px 0 0; border-top: 1px solid var(--border); }
+.device-info-row {
+  display: grid; grid-template-columns: minmax(112px, 0.34fr) minmax(0, 1fr); gap: 12px;
+  align-items: center; padding: 10px 2px; border-bottom: 1px solid var(--border);
+}
+.device-info-row dt { color: var(--muted); font-size: var(--text-xs); }
+.device-info-row dd { min-width: 0; margin: 0; display: flex; align-items: center; justify-content: space-between; gap: 10px; overflow-wrap: anywhere; }
+.device-info-row dd .mono { min-width: 0; overflow-wrap: anywhere; }
+.device-info-endpoint-row dd { align-items: flex-start; }
 
 .section-heading { font-size: var(--text-sm); font-weight: 600; color: var(--fg); margin: 0 0 10px; }
 .tool-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
@@ -413,8 +452,13 @@ button, input, select { font-family: inherit; font-size: var(--text-sm); color: 
 @media (max-width: 760px) {
   .console-body { flex-direction: column; }
   .sidebar { width: 100%; flex: 0 0 auto; flex-direction: row; align-items: center; overflow-x: auto; border-right: none; border-bottom: 1px solid var(--border); padding: 6px 8px; gap: 6px; }
-  .nav-group-head { display: none; }
-  .sidebar-device-list { flex-direction: row; gap: 4px; }
+  .nav-group-head:not(.more-group-head) { display: none; }
+  .more-group-head { display: block; width: auto; flex: 0 0 auto; margin-top: 0; }
+  .more-group-head .nav-group-btn { width: auto; min-height: 36px; gap: 10px; padding: 5px 8px; }
+  .sidebar-device-list, .sidebar-more-list { flex-direction: row; gap: 4px; }
+  .more-device-item { width: auto; max-width: 240px; flex: 0 0 auto; }
+  .device-info-head { align-items: flex-start; }
+  .device-info-row { grid-template-columns: minmax(90px, 0.38fr) minmax(0, 1fr); gap: 8px; }
   .nav-item { width: auto; flex: 0 0 auto; }
   .console-main { padding: 16px; }
   .device-command-card { flex-direction: column; align-items: stretch; }

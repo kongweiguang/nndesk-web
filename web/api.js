@@ -339,34 +339,37 @@ export async function registerAccount(baseUrl, username, password, inviteCode = 
 }
 
 /**
- * 退出登录：先从服务端解绑当前浏览器 `controller` 信任白名单节点，再吊销 Bearer Token，
- * 并在显式登出时清除本地 Ed25519 私钥种子以防止公用浏览器残留免密远控权限。
+ * 退出登录：先清理本地会话与可选浏览器密钥，再从服务端解绑主控节点并吊销 Bearer Token；
+ * 本地清理不留在网络请求的 finally 中，避免迟到的旧登出删除新账号会话。
  */
 export async function logoutAccount(baseUrl, token, endpointId = "", { rotateIdentity = true } = {}) {
-  try {
-    if (token && endpointId) {
-      await apiFetch(baseUrl, `/api/v1/devices/${encodeURIComponent(endpointId)}`, {
-        method: "DELETE",
-        token,
-      }).catch(() => {});
-    }
-    if (token) await apiFetch(baseUrl, "/api/v1/auth/logout", { method: "POST", token });
-  } finally {
-    saveAuthSession(null);
-    if (rotateIdentity) {
-      try {
-        localStorage.removeItem("nndesk_web_ed25519_sk_v1");
-      } catch {}
-    }
+  // 本地会话/身份清理先完成，避免网络等待期间的新账号被旧登出 finally 覆盖。
+  saveAuthSession(null);
+  if (rotateIdentity) {
+    try {
+      localStorage.removeItem("nndesk_web_ed25519_sk_v1");
+    } catch {}
   }
+  if (token && endpointId) {
+    await apiFetch(baseUrl, `/api/v1/devices/${encodeURIComponent(endpointId)}`, {
+      method: "DELETE",
+      token,
+    }).catch(() => {});
+  }
+  if (token) await apiFetch(baseUrl, "/api/v1/auth/logout", { method: "POST", token });
 }
 
 /**
- * 拉取当前登录账号下的受控主机列表（`GET /api/v1/devices`）。
+ * 严格拉取当前账号下的完整设备快照（包含 controller 节点）。
  */
 export async function fetchAccountDevices(baseUrl, token) {
-  return apiFetch(baseUrl, "/api/v1/devices", { token });
+  const data = await apiFetch(baseUrl, "/api/v1/devices?include_controllers=true", { token });
+  if (!Array.isArray(data?.devices)) throw new Error("服务器返回的设备列表格式无效");
+  return data;
 }
+
+/** 暴露纯设备快照投影，供 UI 与 Node 契约测试共用。 */
+export { projectAccountDevices } from "./device_projection.js";
 
 /**
  * 将当前浏览器持久化 Ed25519 节点注册为同账号 `controller`（使同账号受控主机自动信任免密直连）。
@@ -391,6 +394,7 @@ export async function registerBrowserController(baseUrl, token, endpointId, devi
       name: deviceName,
       os,
       role: "controller",
+      client_kind: "web",
       relay_url: relayUrl || null,
       direct_addrs: [],
     },
