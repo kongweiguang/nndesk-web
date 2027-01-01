@@ -434,7 +434,7 @@ export class SessionPopoutManager {
    * 处理 `popup.html` 发回主页面的输入、快捷键、剪贴板、收回指令与文件拖拽上传（严格受 `isViewOnly` 门控）。
    */
   handlePopupMessage(ev) {
-    if (ev.origin !== window.location.origin) return;
+    if (ev.origin !== window.location.origin || !this.popupWin || ev.source !== this.popupWin) return;
     const msg = ev.data;
     if (!msg || typeof msg !== "object") return;
     if (msg.type === "nndesk_frame_presented") {

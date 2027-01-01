@@ -131,6 +131,7 @@ test("主画布、画中画和独立窗口使用同一倍率，不串手势余�
   };
   Object.assign(input, opts);
   const manager = new SessionPopoutManager({ mainCanvas: { getContext: () => ({}) }, ...opts });
+  manager.popupWin = { closed: false, postMessage() {}, close() { this.closed = true; } };
   cleanup.push(() => manager.destroy());
   const pip = new EventTarget();
   const canvas = new EventTarget();

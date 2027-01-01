@@ -8,13 +8,16 @@ import {
   normalizeDeviceRecord,
 } from "./api_http.js";
 import { normalizeServerBase, saveAuthSession } from "./api_session.js";
+import { detectPlatformOs } from "./transport.js";
 
 // 保持既有 api.js 导出面不变，具体实现按存储、HTTP 和登出职责拆分，避免循环依赖。
 export {
   AUTH_SESSION_KEY,
   AUTH_SESSION_LOCK_NAME,
+  BROWSER_IDENTITY_STORAGE_KEY,
   clearAuthSessionIfMatching,
   clearAuthSessionIfMatchingLocked,
+  clearBrowserIdentityKey,
   commitAuthSessionCore,
   commitAuthSessionIfUnchanged,
   loadAuthSession,
@@ -252,7 +255,7 @@ export function normalizeRegistrationMode(raw) {
 export async function probeServerHealth(baseUrl) {
   const t0 = performance.now();
   const data = await apiFetch(baseUrl, "/api/v1/health");
-  const embeddedRelay = data?.embedded_relay_enabled ?? data?.relay_enabled;
+  const embeddedRelay = data?.embedded_relay_enabled;
   const relayUrl = typeof data?.relay_url === "string" ? data.relay_url.trim() : "";
   return {
     ...data,
@@ -359,12 +362,7 @@ export {
  * 该浏览器的 `endpoint_id` 写入 `controller_endpoint_ids` 信任白名单。
  */
 export async function registerDevice(baseUrl, token, endpointId, deviceName, relayUrl, { signal } = {}) {
-  const ua = navigator.userAgent || "";
-  let os = "linux";
-  if (/iPhone|iPad/i.test(ua)) os = "ios";
-  else if (/Android/i.test(ua)) os = "android";
-  else if (/Mac OS X|Macintosh/i.test(ua)) os = "macos";
-  else if (/Windows/i.test(ua)) os = "windows";
+  const os = detectPlatformOs();
 
   const data = await apiFetch(baseUrl, "/api/v1/devices/register", {
     method: "POST",
@@ -383,9 +381,6 @@ export async function registerDevice(baseUrl, token, endpointId, deviceName, rel
   return normalizeDeviceRecord(data);
 }
 
-/** 兼容既有调用名：注册浏览器主控节点并返回解析后的服务端记录或 null。 */
-export const registerBrowserController = registerDevice;
-
 /**
  * 续期浏览器主控节点在线心跳（`POST /api/v1/devices/heartbeat`），返回解析后的服务端记录或 null。
  */
@@ -401,9 +396,6 @@ export async function heartbeatDevice(baseUrl, token, endpointId, relayUrl, { si
   });
   return normalizeDeviceRecord(data);
 }
-
-/** 兼容既有调用名：续期心跳并返回解析后的服务端记录或 null。 */
-export const heartbeatBrowserController = heartbeatDevice;
 
 /**
  * 将 Windows 原始设备名（如 `\\.\DISPLAY1`）与显示器型号规整为易读中文标签（如 `显示器 1 · PHL 279P1`）。

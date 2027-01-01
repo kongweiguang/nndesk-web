@@ -30,7 +30,6 @@ import {
   loadServerSettings,
   patchDevice,
   projectAccountDevices,
-  registerBrowserController,
   registerDevice,
 } from "../web/api.js";
 import {
@@ -289,7 +288,7 @@ test("projectAccountDevices 忽略大小写重复的本机 controller", () => {
   assert.equal(moreDevices[1].name, "其他控制器");
 });
 
-test("registerBrowserController 在请求体中声明 client_kind 为 web", async () => {
+test("registerDevice 在请求体中声明 client_kind 为 web", async () => {
   let requestBody;
   const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
   Object.defineProperty(globalThis, "navigator", {
@@ -301,7 +300,7 @@ test("registerBrowserController 在请求体中声明 client_kind 为 web", asyn
       requestBody = JSON.parse(init.body);
       return jsonResponse({ status: "ok" });
     }, async () => {
-      await registerBrowserController("https://desk.example", "token-a", "browser-ep", "Chrome", "https://desk.example/relay");
+      await registerDevice("https://desk.example", "token-a", "browser-ep", "Chrome", "https://desk.example/relay");
     });
   } finally {
     if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
@@ -350,7 +349,7 @@ test("迟到的旧账号登出响应不会清除随后登录的新会话", async
 });
 
 test("账号会话代次递增后拒绝旧响应", () => {
-  const state = { authGeneration: 8 };
+  const state = { sessionGeneration: 8 };
   assert.equal(isCurrentAuthGeneration(state, 8), true);
   assert.equal(advanceAuthGeneration(state), 9);
   assert.equal(isCurrentAuthGeneration(state, 8), false);
@@ -382,7 +381,6 @@ function makeSyncState(overrides = {}) {
   return {
     settings: { serverUrl: "https://desk.example", relayUrl: "" },
     auth: { token: "token-a", serverUrl: "https://desk.example", user: { username: "alice" } },
-    authGeneration: 0,
     sessionGeneration: 0,
     mutationVersion: 0,
     devices: [],
@@ -494,7 +492,7 @@ test("patchDevice 外部取消保持可区分的 AbortError", async () => {
 test("registerDevice 与 heartbeatDevice 返回解析记录且对旧版空响应回退 null", async () => {
   await withFetch(async () => jsonResponse({}), async () => {
     assert.equal(
-      await registerBrowserController("https://desk.example", "token-a", "local-ep", "Chrome", ""),
+      await registerDevice("https://desk.example", "token-a", "local-ep", "Chrome", ""),
       null
     );
     assert.equal(await heartbeatDevice("https://desk.example", "token-a", "local-ep", ""), null);
@@ -1190,6 +1188,12 @@ function createFakeElement(tagName = "div") {
     set innerHTML(value) {
       html = String(value ?? "");
       if (!html) element.children = [];
+    },
+    replaceChildren(...nodes) {
+      html = "";
+      element.children = nodes.map((node) =>
+        typeof node === "string" ? { tagName: "#text", textContent: node } : node
+      );
     },
     classList: {
       add: (token) => classes.add(token),

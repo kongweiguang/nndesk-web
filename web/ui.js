@@ -45,7 +45,7 @@ const state = {
   devicesCollapsed: false,
   moreCollapsed: true,
   registerMode: false,
-  authGeneration: 0,
+  sessionGeneration: 0,
   syncInFlight: null,
   devices: [],
   moreDevices: [],
@@ -296,9 +296,6 @@ function handleControlEvent(msg) {
   } else if (msg.AppsCatalogV2) {
     state.appsV2 = msg.AppsCatalogV2.apps || [];
     renderAppsV2List(state, closePopovers, showToast);
-  } else if (msg.InstalledAppsList) {
-    state.appsV2 = (msg.InstalledAppsList.apps || []).map((a) => ({ ...a, english_name: null, is_running: false, window_titles: [] }));
-    renderAppsV2List(state, closePopovers, showToast);
   } else if (msg.MobileViewportFitAck) {
     state.mobileFitActive = Boolean(msg.MobileViewportFitAck.active);
     syncControlCenterVisuals(state);
@@ -422,7 +419,6 @@ async function startSession(sessionOpts) {
     state.cursor.setPeerCapabilities(bootstrap.peer_ext, {
       displayId: state.activeDisplayId,
       presentationSupported: bootstrap.cursor_presentation_supported,
-      legacyCaptureMode: bootstrap.legacy_cursor_capture_mode,
     }, $("remote-canvas"));
     if (bootstrap.negotiated?.target_fps) state.qualityProfile.targetFps = bootstrap.negotiated.target_fps;
     $("sess-host-name").textContent = state.remoteHostName;

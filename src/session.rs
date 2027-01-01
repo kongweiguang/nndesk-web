@@ -24,17 +24,26 @@ use tokio::sync::{Mutex, mpsc};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
-#[path = "session_dial.rs"]
-mod dial;
-
-use self::dial::{DialAbort, dial_and_handshake};
+use crate::control_projection::control_message_to_js;
 use crate::quic_crypto;
-use crate::session_auth::{WebConnectConfig, control_message_to_js};
+use crate::session_auth::WebConnectConfig;
+use crate::session_dial::{DialAbort, dial_and_handshake};
 use crate::session_handshake::read_length_prefixed_frame;
 use crate::ticket::{generate_secret_key_hex, secret_key_from_hex};
 use crate::video_epoch_gate::{VideoEpochGate, VideoStreamPrefixOutcome};
 
-const IDENTITY_KEY_STORAGE: &str = "nndesk_web_ed25519_sk_v1";
+/// 浏览器本地持久化 Ed25519 私钥的 `localStorage` 键名（供 WASM 导出清理函数与加载共享）。
+pub const IDENTITY_KEY_STORAGE: &str = "nndesk_web_ed25519_sk_v1";
+
+/// 清除浏览器本地持久化的 Ed25519 私钥，使下次连接或登录生成全新节点身份。
+pub fn clear_browser_secret_hex() {
+    if let Some(storage) = web_sys::window()
+        .and_then(|w| w.local_storage().ok())
+        .flatten()
+    {
+        let _ = storage.remove_item(IDENTITY_KEY_STORAGE);
+    }
+}
 
 /// 从浏览器 `localStorage` 加载或首次生成并持久化 32 字节 Ed25519 私钥（64 位十六进制）。
 ///
@@ -72,12 +81,12 @@ fn is_loopback_relay_host(url: &RelayUrl) -> bool {
 }
 
 /// 将任意错误文本转为 `JsValue`。
-fn js_err(msg: impl Into<String>) -> JsValue {
+pub(crate) fn js_err(msg: impl Into<String>) -> JsValue {
     JsValue::from_str(&msg.into())
 }
 
 /// 向 JS 回调上报会话状态变迁。
-fn emit_status(cb: &Function, state: &str, detail: &str) {
+pub(crate) fn emit_status(cb: &Function, state: &str, detail: &str) {
     let _ = cb.call2(
         &JsValue::NULL,
         &JsValue::from_str(state),

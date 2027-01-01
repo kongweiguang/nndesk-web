@@ -142,7 +142,7 @@ window.__nndeskDrawNow = (disp, src, frameSeq) => {
 };
 
 window.addEventListener("message", (ev) => {
-  if (ev.origin !== origin || !ev.data) return;
+  if (ev.origin !== origin || !window.opener || ev.source !== window.opener || !ev.data) return;
   if (ev.data.type === "nndesk_telemetry") {
     const t = ev.data.telemetry || {};
     const tag = t.linkMode === "p2p_lan" ? "LAN P2P" : t.linkMode === "p2p_wan" ? "WAN P2P" : "RELAY";

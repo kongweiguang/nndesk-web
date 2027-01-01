@@ -118,7 +118,7 @@ export function saveRecentTarget(target, label) {
 export function renderRecentChips() {
   const box = $("recent-chips");
   if (!box) return;
-  box.innerHTML = "";
+  box.replaceChildren();
   const list = loadRecents();
   box.hidden = list.length === 0;
   if (!list.length) return;
@@ -402,7 +402,7 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
     withButtonBusy($("btn-test-server"), "探测中...", async () => {
       try {
         const res = await probeServerHealth($("set-server-url").value);
-        const relayOn = res.embedded_relay_enabled ?? res.relay_enabled;
+        const relayOn = res.embedded_relay_enabled;
         $("set-server-probe").textContent = `连通正常（${res.rttMs} ms）· 内置中继：${relayOn ? "已启用" : "未启用"}`;
       } catch (err) {
         $("set-server-probe").textContent = `探测失败：${err.message}`;

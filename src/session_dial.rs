@@ -12,7 +12,7 @@ use tokio::sync::Notify;
 use wasm_bindgen::prelude::*;
 use web_sys::AbortSignal;
 
-use super::{emit_status, js_err};
+use crate::session::{emit_status, js_err};
 use crate::session_auth::{
     STREAM_TAG_CONTROL, SessionBootstrapSummary, WebAuthRetryState, WebConnectConfig,
     takeover_conflict_to_js,

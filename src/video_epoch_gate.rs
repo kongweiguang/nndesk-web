@@ -40,8 +40,6 @@ impl VideoEpochGate {
     }
 
     /// 校验流首 28 字节块是否为 `NNDeskEpoch1` 前导并按半环顺序推进代际水位。
-    ///
-    /// 浏览器端未启用 `VideoDeliveryFeedback`，固定使用现代映射 `legacy_mapping = false`。
     pub fn on_stream_first_block(
         &mut self,
         bytes: &[u8; VIDEO_FRAME_HEADER_SIZE],
@@ -49,8 +47,7 @@ impl VideoEpochGate {
         let Some(wire_epoch) = decode_video_epoch_prefix(bytes) else {
             return VideoStreamPrefixOutcome::NotEpochPrefix;
         };
-        let Some(next) = video_generation_from_prefix(self.current_generation, wire_epoch, false)
-        else {
+        let Some(next) = video_generation_from_prefix(self.current_generation, wire_epoch) else {
             return VideoStreamPrefixOutcome::DropStaleEpoch;
         };
         if next > self.current_generation {

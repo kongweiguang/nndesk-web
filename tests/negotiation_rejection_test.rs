@@ -17,41 +17,9 @@ fn result(accepted: bool, reason: Option<&str>) -> ControlMessage {
     }
 }
 
-/// 不论主机是否允许接管，都只提示用户稍后重试，兼容旧端的纯文本错误。
+/// 结构化冲突由握手主循环优先拦截；本函数仅透传 `AuthResult` 拒绝理由与空值默认文案。
 #[test]
-fn structured_and_legacy_conflicts_show_the_same_message() {
-    let reason = "SessionConflict { active_kind: Desktop }";
-    let expected = Some("远端桌面正被其他会话占用，请稍后再试");
-    assert_eq!(
-        negotiation_rejection(&result(false, Some(reason))),
-        expected
-    );
-    // 旧主机用 AppError::Conflict 的显示文本，新主机的兜底消息只含内部原因。
-    let legacy = format!("资源冲突：{reason}");
-    assert_eq!(
-        negotiation_rejection(&result(false, Some(&legacy))),
-        expected
-    );
-    for prefix in ["资源冲突: ", "资源冲突：  ", "资源冲突:\t"] {
-        let legacy = format!("{prefix}{reason}");
-        assert_eq!(
-            negotiation_rejection(&result(false, Some(&legacy))),
-            expected
-        );
-    }
-    for takeover_allowed in [false, true] {
-        let conflict = ControlMessage::SessionTakeoverConflict(SessionTakeoverConflict {
-            holder_name: "private-device".to_owned(),
-            takeover_allowed,
-            reason: reason.to_owned(),
-        });
-        assert_eq!(negotiation_rejection(&conflict), expected);
-    }
-}
-
-/// 其他拒绝原因原样传达；缺少原因时仍需终止，成功和正常的拓扑更新则应继续处理。
-#[test]
-fn only_admission_failures_end_negotiation() {
+fn only_auth_result_failures_end_negotiation() {
     for reason in ["交互桌面已锁定或断开", "资源冲突：显示器不可用"] {
         assert_eq!(
             negotiation_rejection(&result(false, Some(reason))),
@@ -69,6 +37,12 @@ fn only_admission_failures_end_negotiation() {
         negotiation_rejection(&ControlMessage::DisplayTopology(vec![])),
         None
     );
+    let conflict = ControlMessage::SessionTakeoverConflict(SessionTakeoverConflict {
+        holder_name: "private-device".to_owned(),
+        takeover_allowed: false,
+        reason: "busy".to_owned(),
+    });
+    assert_eq!(negotiation_rejection(&conflict), None);
 }
 
 /// 结构化接管冲突载荷：允许接管时保留占用者名供弹窗展示，禁止接管时隐藏占用者名防泄露。
@@ -77,7 +51,7 @@ fn takeover_conflict_payload_masks_disallowed_holder_and_sanitizes_internal_reas
     let allowed = takeover_conflict_payload(&SessionTakeoverConflict {
         holder_name: "MacBook Pro".to_owned(),
         takeover_allowed: true,
-        reason: "资源冲突：SessionConflict { active_kind: Desktop }".to_owned(),
+        reason: "   ".to_owned(),
     });
     assert_eq!(allowed.code, "takeover_conflict");
     assert_eq!(allowed.holder_name, "MacBook Pro");
@@ -93,7 +67,7 @@ fn takeover_conflict_payload_masks_disallowed_holder_and_sanitizes_internal_reas
     let denied = takeover_conflict_payload(&SessionTakeoverConflict {
         holder_name: "private-device".to_owned(),
         takeover_allowed: false,
-        reason: "SessionConflict { active_kind: Desktop }".to_owned(),
+        reason: "internal detail".to_owned(),
     });
     assert_eq!(denied.code, "takeover_conflict");
     assert_eq!(denied.holder_name, "");

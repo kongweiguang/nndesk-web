@@ -176,13 +176,13 @@ export function resetSessionPanelsUi(state) {
     telemetry: { linkMode: "connecting", p2pActive: false, rttMs: 0, hostEncodeMs: 0 },
   });
   state.audio?.reset();
-  if ($("sess-display-tabs")) $("sess-display-tabs").innerHTML = "";
+  if ($("sess-display-tabs")) $("sess-display-tabs").replaceChildren();
   if ($("diag-result-box")) $("diag-result-box").hidden = true;
   if ($("apps-v2-search")) $("apps-v2-search").value = "";
-  if ($("apps-v2-list")) $("apps-v2-list").innerHTML = "";
+  if ($("apps-v2-list")) $("apps-v2-list").replaceChildren();
   if ($("fs-current-path")) $("fs-current-path").textContent = "远端文件浏览器";
-  if ($("fs-entry-list")) $("fs-entry-list").innerHTML = "";
-  if ($("transfer-list")) $("transfer-list").innerHTML = "";
+  if ($("fs-entry-list")) $("fs-entry-list").replaceChildren();
+  if ($("transfer-list")) $("transfer-list").replaceChildren();
   switchControlCenterTab(state, "quality");
   syncMutationControls(state);
   updateSignalAndHud(state);
@@ -194,7 +194,7 @@ export function resetSessionPanelsUi(state) {
 export function renderDisplayTabs(state, onSelectDisplay) {
   const box = $("sess-display-tabs");
   if (!box) return;
-  box.innerHTML = "";
+  box.replaceChildren();
   const list = state.displays.length ? state.displays : [{ id: 0, name: "显示器 1", model_name: null }];
   list.forEach((d, idx) => {
     const btn = document.createElement("button");

@@ -31,32 +31,40 @@ export async function ensureWasmLoaded() {
 }
 
 /**
+ * 统一解析当前浏览器所在的平台标识（与后端 `DeviceOs` 枚举对齐，供注册、展示与按键映射复用）。
+ */
+export function detectPlatformOs() {
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  if (/iPhone|iPad/i.test(ua)) return "ios";
+  if (/Android/i.test(ua)) return "android";
+  if (/Macintosh|Mac OS X/i.test(ua)) return "macos";
+  if (/Windows/i.test(ua)) return "windows";
+  return "linux";
+}
+
+/**
  * 探测当前浏览器的可读设备名称（用于 `HandshakeHello.client_name` 与账号主控节点注册）。
  */
 export function detectBrowserClientName() {
-  const ua = navigator.userAgent || "";
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) || "";
   let browser = "Browser";
   if (ua.includes("Edg/")) browser = "Edge";
   else if (ua.includes("Chrome/")) browser = "Chrome";
   else if (ua.includes("Firefox/")) browser = "Firefox";
   else if (ua.includes("Safari/")) browser = "Safari";
 
-  let os = "";
-  if (/iPhone|iPad/i.test(ua)) os = "iOS";
-  else if (/Android/i.test(ua)) os = "Android";
-  else if (/Macintosh|Mac OS X/i.test(ua)) os = "macOS";
-  else if (/Windows/i.test(ua)) os = "Win";
-  else if (/Linux/i.test(ua)) os = "Linux";
+  const osLabels = { ios: "iOS", android: "Android", macos: "macOS", windows: "Win", linux: "Linux" };
+  const os = osLabels[detectPlatformOs()] || "";
   return os ? `nnDesk Web (${browser}·${os})` : `nnDesk Web (${browser})`;
 }
 
 /**
- * 探测当前浏览器操作系统标识（与后端 `DeviceOs` 对应，用于跨系统快捷键重映射）。
+ * 探测当前浏览器快捷键映射 OS 标识（iOS 复用 macOS Cmd 映射，Android 复用 Linux Ctrl 映射）。
  */
 export function detectBrowserOs() {
-  const ua = navigator.userAgent || "";
-  if (/Macintosh|Mac OS X|iPhone|iPad/i.test(ua)) return "macos";
-  if (/Windows/i.test(ua)) return "windows";
+  const platform = detectPlatformOs();
+  if (platform === "ios" || platform === "macos") return "macos";
+  if (platform === "windows") return "windows";
   return "linux";
 }
 
@@ -68,6 +76,7 @@ export function buildProfileUpdate({ maxBitrateKbps, targetFps, useHevc, audioEn
       target_fps: targetFps,
       min_bitrate_kbps: Math.min(2000, maxBitrateKbps),
       max_bitrate_kbps: maxBitrateKbps,
+      bitrate_mode: maxBitrateKbps === 14_000 ? "Auto" : "Custom",
       preferred_codec: useHevc ? "Hevc" : "H264",
       chroma: "Yuv420",
       color_depth: "Bit8",
