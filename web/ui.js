@@ -16,6 +16,11 @@ import { RemoteInputController } from "./input.js";
 import { DisplayVideoDecoder, OpusAudioPlayer, probeHevcSupport, sessionCodecOptions } from "./media.js";
 import { SessionPopoutManager } from "./popout.js";
 import { NnDeskHybridTransport, buildProfileUpdate, detectBrowserOs, ensureWasmLoaded } from "./transport.js";
+import {
+  createTakeoverConfirmController,
+  formatTakenOverMessage,
+  isTakeoverAllowedConflict,
+} from "./takeover_modal.js";
 import { raceWithAbort } from "./webrtc_bulk.js";
 import { renderDevices, renderRecentChips, saveRecentTarget, syncAccountAndDevices, wireConsoleEvents } from "./ui_console.js";
 import {
@@ -82,6 +87,7 @@ const state = {
 };
 
 let toastTimer = null;
+let takeoverModal = null;
 
 /** 在底部展示非阻塞轻量提示 Toast。 */
 function showToast(msg, ms = 2600) {
@@ -125,7 +131,8 @@ function isInputCaptured() {
     $("popover-network").hidden &&
     $("popover-control").hidden &&
     $("file-drawer").hidden &&
-    $("connecting-card").hidden
+    $("connecting-card").hidden &&
+    !takeoverModal?.isOpen()
   );
 }
 
@@ -302,10 +309,13 @@ function handleControlEvent(msg) {
 }
 
 /** 发起远程会话连接，保留分享 PIN 的显式来源；失败时彻底退回控制台，避免黑屏画布卡死。 */
-async function startSession({
-  rawTarget, credential = "", authMethod = "", relayUrlOverride = "",
-  hostNameHint = "", viewOnly = false, forceRelay = false, openFilesAfter = false, textMode = false,
-}) {
+async function startSession(sessionOpts) {
+  const {
+    rawTarget, credential = "", authMethod = "", relayUrlOverride = "",
+    hostNameHint = "", viewOnly = false, forceRelay = false, openFilesAfter = false,
+    textMode = false, forceTakeover = false,
+  } = sessionOpts;
+  takeoverModal?.close();
   closeSession(false);
   // 关闭会话时即使 WASM 仍在加载、传输对象尚未创建，也要作废本次拨号。
   const attempt = new AbortController();
@@ -357,6 +367,25 @@ async function startSession({
         if (reason && reason !== "soft_timeout") showToast("P2P 通道中断，已无缝热回退至加密中继");
         updateSignalAndHud(state);
       },
+      onTakenOver: ({ byClientName }) => {
+        // 被接管后立即停音视频、释放输入并销毁解码器，绝不触发任何自动重连防止双端互踢。
+        if (state.timerInterval) clearInterval(state.timerInterval);
+        state.timerInterval = null;
+        state.files?.abortAll();
+        state.input?.releaseAllModifiers();
+        state.input?.destroy();
+        state.input = null;
+        state.audio.stop();
+        for (const dec of state.decoders.values()) dec.close();
+        state.decoders.clear();
+        resetCursorOwnership();
+        closePopovers();
+        closeFileDrawer();
+        $("stage-banner-text").textContent = formatTakenOverMessage(byClientName);
+        $("btn-banner-action").textContent = "返回控制台";
+        $("btn-banner-action").onclick = () => closeSession(true);
+        $("stage-banner").hidden = false;
+      },
       onDisconnected: (reason) => {
         // 远端断连不等待用户点击返回：立即作废解码代次并停掉所有已排程音频，防止残留声音。
         state.audio.stop();
@@ -372,7 +401,7 @@ async function startSession({
 
     const connecting = transport.connect({
       endpointId, relayUrls: safeRelayUrls, authMethod: effectiveAuthMethod, credential: effectiveCred,
-      viewOnly, forceRelay, textMode, supportsHevc: state.hevcCapable, audioEnabled: true,
+      viewOnly, forceRelay, textMode, forceTakeover, supportsHevc: state.hevcCapable, audioEnabled: true,
       maxBitrateKbps: state.qualityProfile.maxBitrateKbps, targetFps: state.qualityProfile.targetFps,
       customIce: state.settings.customIceUrl
         ? { url: state.settings.customIceUrl, username: state.settings.customIceUser, credential: state.settings.customIceCredential }
@@ -416,6 +445,14 @@ async function startSession({
     if (attempt.signal.aborted || err?.message === "连接已取消") return;
     $("connecting-card").hidden = true;
     closeSession(true);
+    if (isTakeoverAllowedConflict(err)) {
+      takeoverModal?.open({
+        holderName: err.holderName,
+        reason: err.reason,
+        retryOpts: { ...sessionOpts, forceTakeover: true },
+      });
+      return;
+    }
     showToast(`连接失败：${err?.message || err}`, 4200);
   } finally {
     if (state.connectAbort === attempt) state.connectAbort = null;
@@ -507,6 +544,16 @@ function closeSession(hideView = true) {
 async function bootstrapApp() {
   applyTheme(state.settings.theme);
   $("set-swap-mod").checked = state.settings.swapCtrlCmd !== false;
+  takeoverModal = createTakeoverConfirmController({
+    backdrop: $("modal-takeover-confirm"),
+    form: $("form-takeover-confirm"),
+    holderEl: $("takeover-holder-name"),
+    reasonEl: $("takeover-reason"),
+    confirmBtn: $("btn-takeover-confirm"),
+    cancelBtn: $("btn-takeover-cancel"),
+    closeBtn: $("modal-takeover-confirm")?.querySelector?.('[data-modal-close="takeover"]'),
+    onConfirm: (retryOpts) => startSession(retryOpts),
+  });
   wireConsoleEvents({ state, applyTheme, showToast, startSession });
   wireSessionEvents({
     state, showToast, closeSession, openPopover, closePopovers, openFileDrawer, closeFileDrawer,

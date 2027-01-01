@@ -15,8 +15,8 @@ use nndesk_protocol::{
     AuthMethod, AuthProof, CodecCapabilities, ControlMessage, CursorBitmap,
     CursorPresentationUpdate, CursorShapeUpdate, CursorStateUpdate, CursorStreamScope,
     FEAT_APPS_CATALOG_V2, FEAT_CURSOR_PRESENTATION, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT,
-    FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL, HandshakeHello, PROTOCOL_VERSION,
-    PeerCapabilitiesExtInfo, compute_auth_proof_digest,
+    FEAT_REMOTE_FILE_OFFER, FEAT_SAME_ACCOUNT_TAKEOVER, FEAT_WEBRTC_SIGNAL, HandshakeHello,
+    PROTOCOL_VERSION, PeerCapabilitiesExtInfo, SessionTakeoverConflict, compute_auth_proof_digest,
 };
 use serde::{Deserialize, Serialize};
 
@@ -62,6 +62,74 @@ pub fn negotiation_rejection(message: &ControlMessage) -> Option<&str> {
     }
 }
 
+/// 面向浏览器的结构化同账号接管冲突载荷（camelCase 与前端 JS 字段直接对齐）。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebTakeoverConflictPayload {
+    pub code: String,
+    pub holder_name: String,
+    pub takeover_allowed: bool,
+    pub reason: String,
+    pub message: String,
+}
+
+/// 清洗冲突说明文案，禁止将内部协议枚举调试串（如 `SessionConflict { ... }`）泄漏给用户。
+fn sanitize_takeover_reason(raw: &str) -> String {
+    const BUSY: &str = "远端桌面正被其他会话占用，请稍后再试";
+    let trimmed = raw.trim();
+    let detail = trimmed
+        .strip_prefix("资源冲突")
+        .and_then(|s| s.strip_prefix(['：', ':']))
+        .unwrap_or(trimmed)
+        .trim_start();
+    if trimmed.is_empty() || detail.starts_with("SessionConflict {") {
+        BUSY.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 将协议 `SessionTakeoverConflict` 转换为浏览器结构化冲突对象。
+///
+/// 约束：仅当 `takeover_allowed == true` 时保留 `holder_name` 供二次确认弹窗展示；
+/// 禁止接管时清空 `holder_name` 并返回通用占用文案，避免向非同账号对端泄露设备名称。
+pub fn takeover_conflict_payload(conflict: &SessionTakeoverConflict) -> WebTakeoverConflictPayload {
+    const BUSY: &str = "远端桌面正被其他会话占用，请稍后再试";
+    let allowed = conflict.takeover_allowed;
+    let holder_name = if allowed {
+        conflict.holder_name.trim().to_owned()
+    } else {
+        String::new()
+    };
+    let reason = if allowed {
+        sanitize_takeover_reason(&conflict.reason)
+    } else {
+        BUSY.to_owned()
+    };
+    let message = if allowed && !holder_name.is_empty() {
+        format!("远端桌面正由「{holder_name}」使用，是否接管？")
+    } else if allowed {
+        "远端桌面正由您的另一台设备使用，是否接管？".to_owned()
+    } else {
+        BUSY.to_owned()
+    };
+    WebTakeoverConflictPayload {
+        code: "takeover_conflict".to_owned(),
+        holder_name,
+        takeover_allowed: allowed,
+        reason,
+        message,
+    }
+}
+
+/// 将结构化接管冲突编码为 JS 异常对象，失败时退回可读错误文本。
+#[cfg(target_arch = "wasm32")]
+pub fn takeover_conflict_to_js(conflict: &SessionTakeoverConflict) -> wasm_bindgen::JsValue {
+    let payload = takeover_conflict_payload(conflict);
+    serde_wasm_bindgen::to_value(&payload)
+        .unwrap_or_else(|_| wasm_bindgen::JsValue::from_str(&payload.message))
+}
+
 /// 浏览器端发起连接时的配置参数（支持协助票据/PIN、无人值守密码与同账号免密直连）。
 #[derive(Clone, Debug, Deserialize)]
 pub struct WebConnectConfig {
@@ -93,6 +161,9 @@ pub struct WebConnectConfig {
     pub target_fps: u16,
     #[serde(default = "default_max_bitrate_kbps")]
     pub max_bitrate_kbps: u32,
+    /// 用户确认同账号接管弹窗后置 `true`，握手在 `UpdateProfile` 前显式发送接管请求。
+    #[serde(default)]
+    pub force_takeover: bool,
 }
 
 /// 单次用户连接的鉴权状态；集中保存自动/显式凭据判定与唯一回退预算。
@@ -585,7 +656,14 @@ impl WebConnectConfig {
         })
     }
 
-    /// 构造浏览器端扩展能力声明；光标位在现代呈现/状态事件及旧端推断接线后显式宣告。
+    /// 构造同账号显式接管请求；仅在用户确认接管弹窗后的重试路径调用，绝不影响常规建链。
+    pub fn build_takeover_request(&self) -> ControlMessage {
+        ControlMessage::SessionTakeoverRequest {
+            force_replace_desktop: true,
+        }
+    }
+
+    /// 构造浏览器端扩展能力声明；光标位与同账号接管位在对应接线完成后显式宣告。
     pub fn build_peer_capabilities_ext(&self) -> ControlMessage {
         ControlMessage::PeerCapabilitiesExt {
             feature_bits: FEAT_DIAG_PROBE
@@ -593,7 +671,8 @@ impl WebConnectConfig {
                 | FEAT_MOBILE_VIEWPORT_FIT
                 | FEAT_APPS_CATALOG_V2
                 | FEAT_WEBRTC_SIGNAL
-                | FEAT_CURSOR_PRESENTATION,
+                | FEAT_CURSOR_PRESENTATION
+                | FEAT_SAME_ACCOUNT_TAKEOVER,
             hw_encode: false,
             capture_backend: "webcodecs".to_owned(),
         }

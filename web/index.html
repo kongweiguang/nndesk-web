@@ -595,6 +595,26 @@
     </div>
   </div>
 
+  <div id="modal-takeover-confirm" class="modal-backdrop" hidden>
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-takeover-title">
+      <div class="modal-head">
+        <h2 id="modal-takeover-title" class="modal-title">接管当前远控会话</h2>
+        <button type="button" class="icon-btn" data-modal-close="takeover" aria-label="关闭">✕</button>
+      </div>
+      <form id="form-takeover-confirm" novalidate>
+        <div class="modal-body">
+          <p class="modal-copy">远端桌面正由您的另一台设备「<strong id="takeover-holder-name"></strong>」使用。</p>
+          <p id="takeover-reason" class="hint" hidden></p>
+          <p class="modal-warning">确认接管后，对方会话将立即断开并提示已被当前设备接管。</p>
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="btn-takeover-cancel" class="btn">取消</button>
+          <button type="submit" id="btn-takeover-confirm" class="btn btn-primary">确认接管</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="toast" class="toast" hidden></div>
   <script type="module" src="./ui.js"></script>
 </body>

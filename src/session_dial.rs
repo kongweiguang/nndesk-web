@@ -15,6 +15,7 @@ use web_sys::AbortSignal;
 use super::{emit_status, js_err};
 use crate::session_auth::{
     STREAM_TAG_CONTROL, SessionBootstrapSummary, WebAuthRetryState, WebConnectConfig,
+    takeover_conflict_to_js,
 };
 use crate::session_handshake::{HandshakeError, perform_handshake};
 
@@ -119,6 +120,9 @@ pub(super) async fn dial_and_handshake(
             }
             Err(err) => {
                 conn.close(VarInt::from_u32(1), b"handshake_failed");
+                if let Some(conflict) = err.takeover_conflict {
+                    return Err(takeover_conflict_to_js(&conflict));
+                }
                 if auth_state.retry_with_fallback(err.fallback_method) {
                     // 与 Desktop 一致：旧连接已经被主机关闭，只能携带同一凭据发起全新握手。
                     continue;

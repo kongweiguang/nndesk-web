@@ -142,6 +142,7 @@ export class NnDeskHybridTransport {
       audio_enabled: opts.audioEnabled !== false,
       target_fps: opts.targetFps || 60,
       max_bitrate_kbps: opts.maxBitrateKbps || 20_000,
+      force_takeover: Boolean(opts.forceTakeover),
     };
 
     onStep("iroh", "正在通过加密中继建连并执行挑战响应鉴权...");
@@ -281,6 +282,21 @@ export class NnDeskHybridTransport {
     if (this.closed || !msgObj || typeof msgObj !== "object") return;
     if (msgObj.WebRtcSignal) {
       this.webrtc?.handleSignal(msgObj.WebRtcSignal);
+      return;
+    }
+    if (msgObj.SessionTakenOver) {
+      const info = msgObj.SessionTakenOver;
+      const byClientName = String(info.by_client_name || "").trim();
+      const reason = String(info.reason || "").trim();
+      // 先关闭传输以中止底层 QUIC 断连回调覆盖原因，再通知 UI 停音视频与输入并严禁自动重连。
+      this.close(false);
+      if (typeof this.callbacks.onTakenOver === "function") {
+        this.callbacks.onTakenOver({ byClientName, reason });
+      } else {
+        this.callbacks.onDisconnected?.(
+          byClientName ? `当前远控已被您的另一台设备「${byClientName}」接管` : "当前远控已被其他设备接管"
+        );
+      }
       return;
     }
     if (msgObj.Ping && this.wasm) {

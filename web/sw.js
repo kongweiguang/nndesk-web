@@ -22,6 +22,7 @@ const PRECACHE_URLS = [
   "./webrtc_bulk.js",
   "./webrtc_p2p.js",
   "./transport.js",
+  "./takeover_modal.js",
   "./media_codec.js",
   "./media.js",
   "./video_stats.js",
