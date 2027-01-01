@@ -13,7 +13,7 @@ import { CursorOwnershipPolicy, applyCursorToCanvas } from "./cursor.js";
 import { abortLinkDiagnosis, handleDiagProbeResponse } from "./diag_probe.js";
 import { StreamingFileManager } from "./files.js";
 import { RemoteInputController } from "./input.js";
-import { DisplayVideoDecoder, OpusAudioPlayer, probeHevcSupport } from "./media.js";
+import { DisplayVideoDecoder, OpusAudioPlayer, probeHevcSupport, sessionCodecOptions } from "./media.js";
 import { SessionPopoutManager } from "./popout.js";
 import { NnDeskHybridTransport, buildProfileUpdate, detectBrowserOs, ensureWasmLoaded } from "./transport.js";
 import { raceWithAbort } from "./webrtc_bulk.js";
@@ -46,6 +46,8 @@ const state = {
   moreDevices: [],
   selectedItem: null,
   localEndpointId: "",
+  textMode: false,
+  browserSupportsHevc: false,
   hevcCapable: false,
   preferredCodec: "H264",
   hevcFallbackNotified: false,
@@ -214,7 +216,7 @@ function cycleDisplay(step) {
 function sendQualityProfile(maxBitrateKbps = null, targetFps = null, codec = null) {
   if (typeof maxBitrateKbps === "number" && maxBitrateKbps > 0) state.qualityProfile.maxBitrateKbps = maxBitrateKbps;
   if (typeof targetFps === "number" && targetFps > 0) state.qualityProfile.targetFps = targetFps;
-  if (codec === "Hevc" && state.hevcCapable) state.preferredCodec = "Hevc";
+  if (codec === "Hevc" && !state.textMode && state.hevcCapable) state.preferredCodec = "Hevc";
   else if (codec === "H264") state.preferredCodec = "H264";
   state.transport?.sendControlMsg(buildProfileUpdate({
     ...state.qualityProfile,
@@ -302,7 +304,7 @@ function handleControlEvent(msg) {
 /** 发起远程会话连接，保留分享 PIN 的显式来源；失败时彻底退回控制台，避免黑屏画布卡死。 */
 async function startSession({
   rawTarget, credential = "", authMethod = "", relayUrlOverride = "",
-  hostNameHint = "", viewOnly = false, forceRelay = false, openFilesAfter = false,
+  hostNameHint = "", viewOnly = false, forceRelay = false, openFilesAfter = false, textMode = false,
 }) {
   closeSession(false);
   // 关闭会话时即使 WASM 仍在加载、传输对象尚未创建，也要作废本次拨号。
@@ -317,6 +319,8 @@ async function startSession({
 
   state.grantedFullControl = true;
   state.viewOnly = viewOnly;
+  state.textMode = textMode;
+  if (textMode) state.qualityProfile.targetFps = 30;
   syncMutationControls(state);
   updateSignalAndHud(state);
 
@@ -335,6 +339,7 @@ async function startSession({
       },
     });
 
+    Object.assign(state, sessionCodecOptions(state.browserSupportsHevc, textMode));
     const transport = new NnDeskHybridTransport({
       getActiveDisplayId: () => state.activeDisplayId,
       onStep: (_s, detail) => { $("connecting-detail").textContent = detail; },
@@ -367,7 +372,7 @@ async function startSession({
 
     const connecting = transport.connect({
       endpointId, relayUrls: safeRelayUrls, authMethod: effectiveAuthMethod, credential: effectiveCred,
-      viewOnly, forceRelay, supportsHevc: state.hevcCapable, audioEnabled: true,
+      viewOnly, forceRelay, textMode, supportsHevc: state.hevcCapable, audioEnabled: true,
       maxBitrateKbps: state.qualityProfile.maxBitrateKbps, targetFps: state.qualityProfile.targetFps,
       customIce: state.settings.customIceUrl
         ? { url: state.settings.customIceUrl, username: state.settings.customIceUser, credential: state.settings.customIceCredential }
@@ -443,6 +448,7 @@ function mountSessionControllers() {
     onPopupClipboardText: (text) => state.input?.pushExplicitClipboardText(text),
     onFramePresented: (dispId, frameSeq) => {
       if (dispId !== state.activeDisplayId) return;
+      state.decoders.get(dispId)?.markPresented();
       applyCursorCss(state.cursor.onFramePresented(frameSeq));
     },
   });
@@ -511,12 +517,11 @@ async function bootstrapApp() {
   window.addEventListener("beforeunload", () => closeSession(false));
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).catch(() => {});
 
-  state.hevcCapable = await probeHevcSupport();
-  state.preferredCodec = state.hevcCapable ? "Hevc" : "H264";
+  state.browserSupportsHevc = await probeHevcSupport();
   const hasWebCodecs = typeof VideoDecoder !== "undefined";
   $("cap-webcodecs-dot").className = `dot${hasWebCodecs ? " online" : " warning"}`;
   $("cap-webcodecs").textContent = hasWebCodecs
-    ? `WebCodecs 硬解：已就绪（${state.hevcCapable ? "HEVC + H.264" : "H.264"}）`
+    ? `WebCodecs 已就绪（${state.browserSupportsHevc ? "HEVC + H.264" : "H.264"}）`
     : "WebCodecs：需在 HTTPS 或 localhost 安全上下文运行";
   const hasFsa = typeof window.showSaveFilePicker === "function";
   $("cap-fsa-dot").className = `dot${hasFsa ? " online" : ""}`;

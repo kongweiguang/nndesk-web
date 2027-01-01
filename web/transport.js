@@ -137,6 +137,7 @@ export class NnDeskHybridTransport {
       auth_method: opts.authMethod || "",
       credential: opts.credential || "",
       view_only: Boolean(opts.viewOnly),
+      text_mode: opts.textMode === true,
       supports_hevc: Boolean(opts.supportsHevc),
       audio_enabled: opts.audioEnabled !== false,
       target_fps: opts.targetFps || 60,

@@ -85,6 +85,10 @@
                 <button type="submit" id="btn-assist-connect" class="btn btn-primary">发起连接</button>
               </form>
               <p class="hint">同账号已信任设备可留空免密直连；6 位数字会自动兼容临时 PIN 与无人值守密码。</p>
+              <div class="relay-preferences">
+                <label class="check-row"><input type="checkbox" id="assist-text-clarity" autocomplete="off" /> 清晰文字 <small>最高 1440p · H.264 · 30 帧</small></label>
+                <label class="check-row"><input type="checkbox" id="assist-force-relay" autocomplete="off" /> 仅走中继</label>
+              </div>
               <div id="recent-chips" class="chip-row" hidden></div>
             </div>
 
@@ -103,7 +107,7 @@
               <div class="card">
                 <div class="card-head-row"><span class="card-title">浏览器传输与解码能力</span></div>
                 <ul class="cap-list">
-                  <li class="cap-row"><span id="cap-webcodecs-dot" class="dot"></span><span id="cap-webcodecs">WebCodecs 硬解：检测中...</span></li>
+                  <li class="cap-row"><span id="cap-webcodecs-dot" class="dot"></span><span id="cap-webcodecs">WebCodecs 检测中...</span></li>
                   <li class="cap-row"><span id="cap-webrtc-dot" class="dot online"></span><span id="cap-webrtc">WebRTC P2P：就绪（部分可靠媒体通道零队头阻塞）</span></li>
                   <li class="cap-row"><span id="cap-fsa-dot" class="dot"></span><span id="cap-fsa">大文件直写：检测中...</span></li>
                 </ul>
@@ -129,6 +133,7 @@
                       <span id="dev-status-badge" class="status-badge"><span class="dot"></span>离线</span>
                     </div>
                     <div id="dev-summary" class="device-summary mono"></div>
+                    <label class="check-row relay-preferences"><input type="checkbox" id="dev-text-clarity" autocomplete="off" /> 清晰文字 <small>最高 1440p · H.264 · 30 帧</small></label>
                   </div>
                 </div>
                 <div class="device-command-cta">
@@ -341,7 +346,13 @@
     </header>
 
     <main id="stage-wrap" class="stage-wrap">
-      <canvas id="remote-canvas" class="remote-canvas" tabindex="0"></canvas>
+      <div id="pixel-viewport" class="pixel-viewport">
+        <canvas id="remote-canvas" class="remote-canvas" tabindex="0"></canvas>
+      </div>
+      <div id="pixel-tools" class="pixel-tools" hidden>
+        <span id="pixel-pan" title="拖动查看其他区域，双击回到中心">⠿ 拖动平移</span>
+        <button type="button" id="pixel-fit">适应窗口</button>
+      </div>
       <div id="connecting-card" class="stage-card" hidden>
         <div class="card-title" id="connecting-title">正在连接远端主机</div>
         <p id="connecting-detail" class="hint">初始化中...</p>
@@ -395,8 +406,12 @@
 
         <div class="cc-body">
           <div id="cc-pane-quality" class="cc-pane">
+            <div class="cc-stream">
+              <span id="cc-mode-label" class="pill-state">普通模式</span>
+              <span>实际画面 <span id="cc-stream-info" class="mono">等待画面</span></span>
+            </div>
             <div class="cc-card">
-              <div class="cc-section-head"><span>码率预设</span><span id="cc-bitrate-label" class="mono cc-meta">超清 · 14 Mbps</span></div>
+              <div class="cc-section-head"><span>码率上限</span><span id="cc-bitrate-label" class="mono cc-meta">超清 · 14 Mbps</span></div>
               <div class="seg-group">
                 <button type="button" class="seg-opt" data-cc-bitrate="30000">原画 30M</button>
                 <button type="button" class="seg-opt active" data-cc-bitrate="14000">超清 14M</button>
@@ -411,7 +426,7 @@
               </div>
             </div>
             <div class="cc-card">
-              <div class="cc-section-head"><span>视频编码</span><span id="cc-codec-note" class="cc-meta">浏览器硬解</span></div>
+              <div class="cc-section-head"><span>视频编码</span><span id="cc-codec-note" class="cc-meta">浏览器解码</span></div>
               <div class="seg-group">
                 <button type="button" class="seg-opt" data-cc-codec="Hevc">HEVC</button>
                 <button type="button" class="seg-opt" data-cc-codec="H264">H.264</button>
@@ -432,6 +447,7 @@
             </div>
             <div class="cc-card">
               <button type="button" class="menu-row" id="menu-view-only"><span>仅观看模式</span><span id="menu-view-only-tag" class="pill-state mono">关</span></button>
+              <button type="button" class="menu-row" id="menu-native-pixels" aria-pressed="false"><span>原始像素 1:1</span><span id="menu-native-tag" class="pill-state mono">关</span></button>
               <button type="button" class="menu-row" id="menu-mobile-fit"><span>单窗就地自适应</span><span id="menu-fit-tag" class="pill-state mono">关</span></button>
               <button type="button" class="menu-row" id="menu-hud-toggle"><span>性能监控浮窗 (HUD)</span><span id="menu-hud-tag" class="pill-state mono">开</span></button>
             </div>

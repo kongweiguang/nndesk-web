@@ -192,6 +192,9 @@ export function resetAccountSessionUi(
   state,
   { clearLocalIdentity = false, resetAuthForm = true } = {}
 ) {
+  // 强制中继仅在本次账号会话中有效，画质选择属于浏览器偏好。
+  const forceRelay = $("assist-force-relay");
+  if (forceRelay) forceRelay.checked = false;
   if (clearLocalIdentity) {
     state.localEndpointId = "";
     const display = $("local-ep-display");

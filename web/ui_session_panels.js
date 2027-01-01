@@ -5,6 +5,7 @@
 import { formatDisplayLabel, saveServerSettings } from "./api.js";
 import { macWheelPercent } from "./wheel.js";
 import { startLinkDiagnosis } from "./diag_probe.js";
+import { installPixelView } from "./pixel_view.js";
 import { copyTextSafely } from "./ui_icons.js";
 import { loadRemoteDir, renderAppsV2List, renderTransferList } from "./ui_session_drawer.js";
 
@@ -73,6 +74,11 @@ export function syncControlCenterVisuals(state) {
   });
 
   const { maxBitrateKbps, targetFps } = state.qualityProfile;
+  const mode = $("cc-mode-label");
+  if (mode) {
+    mode.textContent = state.textMode ? "清晰文字" : "普通模式";
+    mode.classList.toggle("on", Boolean(state.textMode));
+  }
   const bitrateName = maxBitrateKbps >= 25000 ? "原画" : maxBitrateKbps >= 12000 ? "超清" : "高清";
   if ($("cc-bitrate-label")) $("cc-bitrate-label").textContent = `${bitrateName} · ${Math.round(maxBitrateKbps / 1000)} Mbps`;
   if ($("cc-fps-label")) $("cc-fps-label").textContent = `${targetFps} fps`;
@@ -84,15 +90,16 @@ export function syncControlCenterVisuals(state) {
     btn.classList.toggle("active", Number(btn.dataset.ccFps) === targetFps);
   });
 
-  const activeCodec = state.preferredCodec === "H264" || !state.hevcCapable ? "H264" : "Hevc";
+  const activeCodec = state.preferredCodec === "H264" || !state.hevcCapable || state.textMode ? "H264" : "Hevc";
   document.querySelectorAll("[data-cc-codec]").forEach((btn) => {
     const isHevc = btn.dataset.ccCodec === "Hevc";
-    btn.disabled = isHevc && !state.hevcCapable;
+    btn.disabled = isHevc && (!state.hevcCapable || state.textMode);
     btn.classList.toggle("active", btn.dataset.ccCodec === activeCodec);
   });
   if ($("cc-codec-note")) {
-    $("cc-codec-note").textContent = state.hevcCapable ? "支持 HEVC / H.264 硬解" : "当前浏览器仅支持 H.264";
+    $("cc-codec-note").textContent = state.textMode ? "最高 1440p · 仅 H.264" : state.hevcCapable ? "支持 HEVC / H.264" : "当前浏览器使用 H.264";
   }
+
 
   const audioOn = Boolean(state.audio?.enabled);
   if ($("icon-audio-on")) $("icon-audio-on").hidden = !audioOn;
@@ -144,6 +151,7 @@ export function syncMutationControls(state) {
  * 关闭会话时全量清空瞬态字段（含遥测、目录路径、应用目录与编解码偏好），杜绝跨主机串状态。
  */
 export function resetSessionPanelsUi(state) {
+  state.pixelView?.reset();
   Object.assign(state, {
     displays: [],
     activeDisplayId: 0,
@@ -160,7 +168,9 @@ export function resetSessionPanelsUi(state) {
     fsPath: "",
     fsParent: null,
     ccTab: "quality",
-    preferredCodec: state.hevcCapable ? "Hevc" : "H264",
+    textMode: false,
+    hevcCapable: false,
+    preferredCodec: "H264",
     hevcFallbackNotified: false,
     qualityProfile: { maxBitrateKbps: 14_000, targetFps: 60 },
     telemetry: { linkMode: "connecting", p2pActive: false, rttMs: 0, hostEncodeMs: 0 },
@@ -227,21 +237,34 @@ export function updateSignalAndHud(state) {
     ? dec.snapshotStats()
     : { fps: 0, bitrateMbps: 0, decodeMs: 0, width: 0, height: 0, codecName: "--" };
   const hasFrame = stats.width > 0 && !isConnecting;
+  const frameRates = hasFrame
+    ? `接收 ${stats.receivedFps} / 解码 ${stats.fps} / 绘制 ${stats.presentedFps} 帧/秒`
+    : "接收 -- / 解码 -- / 绘制 -- 帧/秒";
+  const bitrate = hasFrame ? `${stats.bitrateMbps.toFixed(1)} Mbps` : "--";
   const frmMs = (t.hostEncodeMs || 0) + (stats.decodeMs || 0);
 
   $("hud-path").textContent = pathText;
-  $("hud-fps").textContent = hasFrame ? `${stats.fps} fps` : "--";
-  $("hud-bitrate").textContent = hasFrame ? `${stats.bitrateMbps.toFixed(1)} Mbps` : "--";
+  $("hud-fps").textContent = hasFrame ? `${stats.presentedFps} fps` : "--";
+  $("hud-fps").title = hasFrame ? frameRates : "";
+  $("hud-bitrate").textContent = bitrate;
   $("hud-rtt").textContent = !isConnecting && t.rttMs > 0 ? `${t.rttMs} ms` : "--";
   $("hud-frm").textContent = hasFrame && frmMs > 0 ? `${frmMs.toFixed(1)} ms` : "--";
   $("hud-frm").className = !hasFrame ? "" : frmMs > 35 ? "hud-danger" : frmMs > 18 ? "hud-warn" : "";
   $("hud-codec").textContent = hasFrame ? `${stats.codecName} · WebCodecs` : "--";
   $("hud-res").textContent = hasFrame ? `${stats.width}×${stats.height}` : "--×--";
+  const stream = $("cc-stream-info");
+  if (stream) {
+    stream.textContent = hasFrame
+      ? `${stats.width}×${stats.height} · ${stats.codecName} · ${stats.presentedFps} fps`
+      : "等待画面";
+  }
 
   $("net-detail-lines").textContent = isConnecting
     ? "状态：正在建立端到端加密通道...\n延迟：--   编码：--   帧率：--"
     : `路径：${pathText}   延迟：${t.rttMs > 0 ? `${t.rttMs} ms` : "--"}\n` +
-      `编码：${hasFrame ? stats.codecName : "--"}   帧率：${hasFrame ? `${stats.fps} fps` : "--"}   码率：${hasFrame ? `${stats.bitrateMbps.toFixed(1)} Mbps` : "--"}\n` +
+      `编码 ${hasFrame ? stats.codecName : "--"} · ${frameRates}\n` +
+      `视频 ${bitrate} · 上限 ${state.qualityProfile.maxBitrateKbps / 1000} Mbps\n` +
+      `上次收帧 ${stats.lastPacketAgeMs == null ? "--" : stats.lastPacketAgeMs + " ms 前"} · 上次绘制 ${stats.lastPresentedAgeMs == null ? "--" : stats.lastPresentedAgeMs + " ms 前"}\n` +
       `帧耗时：${hasFrame ? `${frmMs.toFixed(1)} ms (编码 ${(t.hostEncodeMs || 0).toFixed(1)} + 解码 ${stats.decodeMs.toFixed(1)})` : "--"}`;
 }
 
@@ -263,6 +286,7 @@ export function wireSessionEvents({
   restoreDesktopSessionFocus,
 }) {
   const canMutate = () => Boolean(state.grantedFullControl && !state.viewOnly);
+  state.pixelView = installPixelView($, closePopovers, canMutate);
   const guardMutate = (msg) => {
     if (canMutate()) return true;
     showToast(msg);
@@ -355,7 +379,7 @@ export function wireSessionEvents({
   document.querySelectorAll("[data-cc-codec]").forEach((btn) => {
     btn.onclick = () => {
       const codec = btn.dataset.ccCodec;
-      if (codec === "Hevc" && !state.hevcCapable) return;
+      if (codec === "Hevc" && (!state.hevcCapable || state.textMode)) return;
       state.preferredCodec = codec;
       state.hevcFallbackNotified = false;
       sendQualityProfile(null, null, codec);

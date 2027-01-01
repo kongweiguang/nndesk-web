@@ -24,6 +24,8 @@ const PRECACHE_URLS = [
   "./transport.js",
   "./media_codec.js",
   "./media.js",
+  "./video_stats.js",
+  "./pixel_view.js",
   "./files.js",
   "./input_ime.js",
   "./input.js",

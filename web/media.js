@@ -1,6 +1,7 @@
 // @author kongweiguang
 // WebCodecs 硬件视频解码（三级自愈）与 48kHz Opus WebAudio 播放引擎（Annex-B 解析见 `media_codec.js`）。
 
+import { VideoStats } from "./video_stats.js";
 import {
   buildAvcConfig,
   buildHevcConfig,
@@ -37,6 +38,12 @@ export async function probeHevcSupport() {
   return false;
 }
 
+/** 在发起握手时冻结本次会话的能力，迟到的浏览器探测结果只用于下次建连。 */
+export function sessionCodecOptions(browserSupportsHevc, textMode) {
+  const hevcCapable = browserSupportsHevc && !textMode;
+  return { hevcCapable, preferredCodec: hevcCapable ? "Hevc" : "H264" };
+}
+
 /**
  * 单显示器 WebCodecs 低延迟视频解码管线（含三级自愈与真实 `decodeMs` 采样）。
  */
@@ -54,20 +61,18 @@ export class DisplayVideoDecoder {
     this.lastPps = null;
     this.waitingForKey = true;
     this.hevcFailCount = 0;
+    this.avcAcceleration = "prefer-hardware";
+    this.awaitingFirstOutput = false;
+    this.lastWireSeq = null;
     this.closed = false;
 
-    this.lastIdrReqAt = 0;
+    this.lastIdrReqAt = null;
     this.stalledChunks = 0;
     this.stalledSinceAt = 0;
-    this.pendingSubmitAt = new Map();
-    // timestamp -> wire frameSeq；解码输出时原样交还，避免 u64 经 Number 丢精度。
-    this.pendingFrameSeqs = new Map();
+    // 按时间戳关联实际解码帧的编码和提交时刻。线缆帧号原样交还，避免 u64 经 Number 丢精度。
+    this.pendingFrames = new Map();
 
-    this.fpsCount = 0;
-    this.bytesInWindow = 0;
-    this.lastStatAt = performance.now();
-    this.fps = 0;
-    this.bitrateMbps = 0;
+    this.stats = new VideoStats();
     this.decodeMs = 0;
     this.width = 0;
     this.height = 0;
@@ -80,38 +85,43 @@ export class DisplayVideoDecoder {
   ensureDecoder() {
     if (this.closed || typeof VideoDecoder === "undefined") return null;
     if (this.decoder && this.decoder.state !== "closed") return this.decoder;
-    this.decoder = new VideoDecoder({
+    const decoder = new VideoDecoder({
       output: (frame) => {
-        if (this.closed) {
+        if (this.closed || this.decoder !== decoder) {
           frame.close();
           return;
         }
+        this.awaitingFirstOutput = false;
         const now = performance.now();
-        const frameSeq = this.pendingFrameSeqs.get(frame.timestamp);
-        this.pendingFrameSeqs.delete(frame.timestamp);
-        const submitted = this.pendingSubmitAt.get(frame.timestamp);
-        if (submitted !== undefined) {
-          this.pendingSubmitAt.delete(frame.timestamp);
-          const d = Math.max(0, now - submitted);
+        const pending = this.pendingFrames.get(frame.timestamp);
+        if (pending) {
+          this.pendingFrames.delete(frame.timestamp);
+          this.codecName = pending.codec === WIRE_CODEC_HEVC ? "HEVC" : "H.264";
+          const d = Math.max(0, now - pending.submittedAt);
           this.decodeMs = this.decodeMs === 0 ? d : this.decodeMs * 0.7 + d * 0.3;
         }
         this.width = frame.displayWidth || frame.codedWidth || this.width;
         this.height = frame.displayHeight || frame.codedHeight || this.height;
-        this.fpsCount += 1;
+        this.stats.decode(now);
         this.stalledChunks = 0;
         this.stalledSinceAt = 0;
-        this.onFrame?.(this.displayId, frame, this.snapshotStats(), frameSeq);
+        this.onFrame?.(this.displayId, frame, this.snapshotStats(), pending?.frameSeq ?? undefined);
       },
       error: (err) => {
+        if (this.closed || this.decoder !== decoder) return;
         console.warn(`[nnDesk WebCodecs] display ${this.displayId} 解码报错：`, err);
         if (this.configuredCodec === WIRE_CODEC_HEVC) {
           this.hevcFailCount += 1;
           if (this.hevcFailCount >= 2) this.onHevcUnsupported?.(this.displayId);
+        } else if (this.configuredCodec === WIRE_CODEC_H264 && this.awaitingFirstOutput) {
+          // 部分浏览器支持 AVC，但异步拒绝硬解配置。只在首帧前放宽偏好，坏帧仍按原策略恢复。
+          this.avcAcceleration = "no-preference";
         }
         this.resetAndRequestIdr();
       },
     });
-    return this.decoder;
+    this.decoder = decoder;
+    return decoder;
   }
 
   /**
@@ -119,7 +129,7 @@ export class DisplayVideoDecoder {
    */
   requestIdrThrottled(minIntervalMs = 500) {
     const now = performance.now();
-    if (now - this.lastIdrReqAt < minIntervalMs) return;
+    if (this.lastIdrReqAt !== null && now - this.lastIdrReqAt < minIntervalMs) return;
     this.lastIdrReqAt = now;
     this.onNeedIdr?.(this.displayId);
   }
@@ -138,8 +148,7 @@ export class DisplayVideoDecoder {
     this.waitingForKey = true;
     this.stalledChunks = 0;
     this.stalledSinceAt = 0;
-    this.pendingSubmitAt.clear();
-    this.pendingFrameSeqs.clear();
+    this.pendingFrames.clear();
     this.lastIdrReqAt = performance.now();
     this.onNeedIdr?.(this.displayId);
   }
@@ -163,21 +172,21 @@ export class DisplayVideoDecoder {
     if (this.closed || !payload || payload.length === 0) return;
 
     const now = performance.now();
-    this.bytesInWindow += payload.length;
-    if (now - this.lastStatAt >= 1000) {
-      const sec = (now - this.lastStatAt) / 1000;
-      this.fps = Math.round(this.fpsCount / sec);
-      this.bitrateMbps = (this.bytesInWindow * 8) / (sec * 1_000_000);
-      this.fpsCount = 0;
-      this.bytesInWindow = 0;
-      this.lastStatAt = now;
+    // 同一会话、同一屏的线缆帧号单调递增。新 GoP 或传输路径生效后，旧尾帧不能回灌解码器。
+    // 保留没有序号的旧调用，已有的 u64 序号始终用 BigInt 比较，避免越过 2^53 后发生碰撞。
+    if (frameSeq != null && frameSeq !== "") {
+      let seq;
+      try { seq = BigInt(frameSeq); } catch { return; }
+      if (this.lastWireSeq !== null && seq <= this.lastWireSeq) return;
+      this.lastWireSeq = seq;
     }
 
+    // 只统计当前屏幕首次接纳的视频帧，不把旧流尾帧算作当前接收帧率。
+    this.stats.receive(now, payload.length, (flags & FRAME_FLAG_KEYFRAME) !== 0);
     const nalus = splitAnnexBNalus(payload);
     if (nalus.length === 0) return;
 
     const isHevc = codec === WIRE_CODEC_HEVC;
-    this.codecName = isHevc ? "HEVC" : "H.264";
 
     let vps = null;
     let sps = null;
@@ -243,24 +252,27 @@ export class DisplayVideoDecoder {
         dec.configure({
           codec: cfg.codec,
           description: cfg.description,
-          hardwareAcceleration: "prefer-hardware",
+          hardwareAcceleration: isHevc ? "prefer-hardware" : this.avcAcceleration,
           optimizeForLatency: true,
         });
         this.configuredCodec = codec;
+        this.awaitingFirstOutput = true;
         this.waitingForKey = true;
       } catch (err) {
         console.warn("[nnDesk WebCodecs] configure 失败：", err);
         if (isHevc) {
           this.hevcFailCount += 1;
           this.onHevcUnsupported?.(this.displayId);
+        } else if (err?.name === "NotSupportedError") {
+          this.avcAcceleration = "no-preference";
         }
         this.resetAndRequestIdr();
         return;
       }
     }
 
-    if (dec.state !== "configured" || slices.length === 0) {
-      if (dec.state !== "configured") this.requestIdrThrottled(650);
+    if (dec.state !== "configured" || this.configuredCodec !== codec || slices.length === 0) {
+      if (dec.state !== "configured" || this.configuredCodec !== codec) this.requestIdrThrottled(650);
       return;
     }
 
@@ -282,13 +294,8 @@ export class DisplayVideoDecoder {
     }
 
     const ts = Math.max(0, Math.round(timestampUs || now * 1000));
-    if (this.pendingSubmitAt.size > 32) {
-      this.pendingSubmitAt.clear();
-      this.pendingFrameSeqs.clear();
-    }
-    this.pendingSubmitAt.set(ts, now);
-    if (frameSeq === undefined || frameSeq === null) this.pendingFrameSeqs.delete(ts);
-    else this.pendingFrameSeqs.set(ts, frameSeq);
+    if (this.pendingFrames.size > 32) this.pendingFrames.clear();
+    this.pendingFrames.set(ts, { submittedAt: now, frameSeq, codec });
 
     try {
       dec.decode(
@@ -307,6 +314,11 @@ export class DisplayVideoDecoder {
     }
   }
 
+  /** 只在活跃呈现面成功绘制后调用，解码输出不能代替绘制成功。 */
+  markPresented() {
+    if (!this.closed) this.stats.present(performance.now());
+  }
+
   /**
    * 导出当前屏幕解码遥测快照。
    */
@@ -315,8 +327,7 @@ export class DisplayVideoDecoder {
       width: this.width,
       height: this.height,
       codecName: this.codecName,
-      fps: this.fps,
-      bitrateMbps: this.bitrateMbps,
+      ...this.stats.snapshot(performance.now()),
       decodeMs: this.decodeMs,
     };
   }
@@ -330,8 +341,7 @@ export class DisplayVideoDecoder {
       if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
     } catch {}
     this.decoder = null;
-    this.pendingSubmitAt.clear();
-    this.pendingFrameSeqs.clear();
+    this.pendingFrames.clear();
   }
 }
 

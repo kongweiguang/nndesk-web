@@ -1961,7 +1961,7 @@ test("DisplayVideoDecoder 将线缆 frameSeq 原样交给解码输出回调", as
       close() {},
     });
     assert.equal(receivedSeq, MAX_U64_STRING);
-    assert.equal(decoder.pendingFrameSeqs.size, 0);
+    assert.equal(decoder.pendingFrames.size, 0);
     decoder.close();
   } finally {
     if (previousVideoDecoder === undefined) delete globalThis.VideoDecoder;

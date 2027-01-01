@@ -84,6 +84,9 @@ pub struct WebConnectConfig {
     pub view_only: bool,
     #[serde(default = "default_true")]
     pub supports_hevc: bool,
+    /// 本次会话主动选择文字模式时限制协商分辨率，旧调用方保持原来的上限。
+    #[serde(default)]
+    pub text_mode: bool,
     #[serde(default = "default_true")]
     pub audio_enabled: bool,
     #[serde(default = "default_max_fps")]
@@ -485,7 +488,7 @@ impl WebConnectConfig {
 
     /// 构造标准 `nndesk/1` Plane 0 握手首包 `ControlMessage::Hello`。
     pub fn build_hello(&self) -> ControlMessage {
-        let supported_codecs = if self.supports_hevc {
+        let supported_codecs = if self.supports_hevc && !self.text_mode {
             vec![VideoCodecKind::Hevc, VideoCodecKind::H264]
         } else {
             vec![VideoCodecKind::H264]
@@ -495,9 +498,14 @@ impl WebConnectConfig {
             supports_yuv444: false,
             supports_hdr10: false,
             yuv444_hdr_mutually_exclusive: true,
-            max_width: 3840,
-            max_height: 2160,
-            max_fps: self.target_fps.clamp(15, 144),
+            max_width: if self.text_mode { 2560 } else { 3840 },
+            max_height: if self.text_mode { 1440 } else { 2160 },
+            // 文字模式起步 30 帧，仍允许会话内切到 60 帧。
+            max_fps: if self.text_mode {
+                60
+            } else {
+                self.target_fps.clamp(15, 144)
+            },
             supports_virtual_display: true,
             supports_opus_audio: self.audio_enabled,
             supports_true_opus: self.audio_enabled,
@@ -557,10 +565,14 @@ impl WebConnectConfig {
         let max_kbps = self.max_bitrate_kbps.clamp(1_000, 150_000);
         ControlMessage::UpdateProfile(StreamProfile {
             quality_preset: QualityPreset::Balanced,
-            target_fps: self.target_fps.clamp(15, 144),
+            target_fps: if self.text_mode {
+                30
+            } else {
+                self.target_fps.clamp(15, 144)
+            },
             min_bitrate_kbps: 1_500.min(max_kbps),
             max_bitrate_kbps: max_kbps,
-            preferred_codec: if self.supports_hevc {
+            preferred_codec: if self.supports_hevc && !self.text_mode {
                 VideoCodecKind::Hevc
             } else {
                 VideoCodecKind::H264

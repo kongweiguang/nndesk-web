@@ -935,3 +935,36 @@ fn sanitize_resolved_path_handles_cross_platform_boundaries_and_control_chars() 
     );
     assert_eq!(sanitize_resolved_path(&over_utf8), None);
 }
+
+/// 文字模式只约束本次协商，默认配置仍允许 4K 与 HEVC，且不需要第二份 WASM。
+#[test]
+fn text_mode_is_opt_in_and_consistent_across_hello_and_profile() {
+    use nndesk_domain::VideoCodecKind;
+    for enabled in [true, false] {
+        let cfg: WebConnectConfig = serde_json::from_value(serde_json::json!({
+            "endpoint_id": "a".repeat(64),
+            "text_mode": enabled,
+            "target_fps": 60,
+            "max_bitrate_kbps": 14000,
+            "supports_hevc": true
+        }))
+        .unwrap();
+        let ControlMessage::Hello(hello) = cfg.build_hello() else {
+            panic!("hello")
+        };
+        let ControlMessage::UpdateProfile(profile) = cfg.build_initial_profile() else {
+            panic!("profile")
+        };
+        let caps = hello.capabilities;
+        let dims = if enabled { (2560, 1440) } else { (3840, 2160) };
+        assert_eq!((caps.max_width, caps.max_height), dims);
+        assert_eq!(caps.max_fps, 60);
+        assert_eq!(profile.target_fps, if enabled { 30 } else { 60 });
+        assert_eq!(profile.max_bitrate_kbps, 14_000);
+        assert_eq!(
+            caps.supported_codecs.contains(&VideoCodecKind::Hevc),
+            !enabled
+        );
+        assert_eq!(caps.supported_codecs[0], profile.preferred_codec);
+    }
+}
