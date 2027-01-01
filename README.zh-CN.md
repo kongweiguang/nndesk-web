@@ -55,8 +55,8 @@
 2. 解压后将目录路径传给 [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server)：
 
 ```bash
-tar -xzf nndesk-web-v0.1.32-dist.tar.gz
-nndesk-server --web-dir ./nndesk-web-v0.1.32
+tar -xzf nndesk-web-v0.1.33-dist.tar.gz
+nndesk-server --web-dir ./nndesk-web-v0.1.33
 ```
 
 3. 浏览器访问自建服地址 `https://<your-server>/web/`（本机调试访问 `http://localhost:21116/web/`）即可使用。
