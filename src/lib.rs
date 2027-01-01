@@ -12,6 +12,7 @@ pub mod keymap_hid;
 pub mod quic_crypto;
 pub mod session_auth;
 pub mod ticket;
+pub mod video_epoch_gate;
 
 #[cfg(target_arch = "wasm32")]
 pub mod session;

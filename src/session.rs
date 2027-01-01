@@ -5,6 +5,8 @@
 //!
 //! @author kongweiguang
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -30,6 +32,7 @@ use crate::quic_crypto;
 use crate::session_auth::{WebConnectConfig, control_message_to_js};
 use crate::session_handshake::read_length_prefixed_frame;
 use crate::ticket::{generate_secret_key_hex, secret_key_from_hex};
+use crate::video_epoch_gate::{VideoEpochGate, VideoStreamPrefixOutcome};
 
 const IDENTITY_KEY_STORAGE: &str = "nndesk_web_ed25519_sk_v1";
 
@@ -384,20 +387,45 @@ fn spawn_background_pumps(
     });
 
     let on_vid_cb = Arc::new(on_video);
+    let epoch_gate = Rc::new(RefCell::new(VideoEpochGate::new()));
     spawn_local(async move {
         while let Ok(mut stream) = conn.accept_uni().await {
             let vid_cb = Arc::clone(&on_vid_cb);
+            let gate = Rc::clone(&epoch_gate);
             spawn_local(async move {
                 let mut hdr_buf = [0u8; VIDEO_FRAME_HEADER_SIZE];
+                if stream.read_exact(&mut hdr_buf).await.is_err() {
+                    return;
+                }
+                let mut stream_gen = gate.borrow().current();
+                let mut have_header = match gate.borrow_mut().on_stream_first_block(&hdr_buf) {
+                    VideoStreamPrefixOutcome::AcceptedEpoch(next_gen) => {
+                        stream_gen = next_gen;
+                        false
+                    }
+                    VideoStreamPrefixOutcome::DropStaleEpoch => return,
+                    VideoStreamPrefixOutcome::NotEpochPrefix => true,
+                };
                 loop {
-                    if stream.read_exact(&mut hdr_buf).await.is_err() {
+                    if !gate.borrow().is_current(stream_gen) {
                         break;
                     }
+                    if !have_header && stream.read_exact(&mut hdr_buf).await.is_err() {
+                        break;
+                    }
+                    have_header = false;
                     let Ok(header) = VideoFrameHeader::decode(&hdr_buf) else {
                         break;
                     };
+                    // 读取载荷前后双检路由代际，既省去旧流内存分配也避免慢尾帧覆盖新路径画面。
+                    if !gate.borrow().is_current(stream_gen) {
+                        break;
+                    }
                     let mut payload = vec![0u8; header.payload_len as usize];
                     if header.payload_len > 0 && stream.read_exact(&mut payload).await.is_err() {
+                        break;
+                    }
+                    if !gate.borrow().is_current(stream_gen) {
                         break;
                     }
                     let args = Array::new();
