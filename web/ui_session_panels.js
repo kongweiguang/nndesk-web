@@ -2,7 +2,8 @@
 // 远程会话面板渲染器：顶栏显示器页签、双列磨砂性能 HUD（诚实连接中态占位）、
 // 356px Apple HIG 三分段控制中心（画质/视图/工具）、8 分支白话链路诊断与 64 KiB 文件抽屉。
 
-import { formatDisplayLabel } from "./api.js";
+import { formatDisplayLabel, saveServerSettings } from "./api.js";
+import { macWheelPercent } from "./wheel.js";
 import { startLinkDiagnosis } from "./diag_probe.js";
 import { copyTextSafely } from "./ui_icons.js";
 import { loadRemoteDir, renderAppsV2List, renderTransferList } from "./ui_session_drawer.js";
@@ -62,6 +63,15 @@ export function switchControlCenterTab(state, tab) {
  * 同步控制中心「画质 / 视图」分段选中态、全屏按钮文案与顶栏音频/观看徽标（单一状态真源）。
  */
 export function syncControlCenterVisuals(state) {
+  if ($("cc-mac-wheel")) $("cc-mac-wheel").hidden = state.remoteOs !== "macos";
+  const wheelPercent = macWheelPercent(state.settings?.macWheelPercent);
+  document.querySelectorAll("[data-cc-wheel]").forEach((btn) => {
+    const selected = Number(btn.dataset.ccWheel) === wheelPercent;
+    btn.classList.toggle("active", selected);
+    btn.setAttribute("aria-pressed", String(selected));
+    btn.disabled = !state.grantedFullControl || state.viewOnly;
+  });
+
   const { maxBitrateKbps, targetFps } = state.qualityProfile;
   const bitrateName = maxBitrateKbps >= 25000 ? "原画" : maxBitrateKbps >= 12000 ? "超清" : "高清";
   if ($("cc-bitrate-label")) $("cc-bitrate-label").textContent = `${bitrateName} · ${Math.round(maxBitrateKbps / 1000)} Mbps`;
@@ -316,6 +326,15 @@ export function wireSessionEvents({
 
   document.querySelectorAll("#popover-control .seg-tab").forEach((btn) => {
     btn.onclick = () => switchControlCenterTab(state, btn.dataset.ccTab);
+  });
+  document.querySelectorAll("[data-cc-wheel]").forEach((btn) => {
+    btn.onclick = () => {
+      if (state.remoteOs !== "macos" || !canMutate()) return;
+      const percent = macWheelPercent(Number(btn.dataset.ccWheel));
+      state.settings = { ...state.settings, macWheelPercent: percent };
+      saveServerSettings({ macWheelPercent: percent });
+      syncControlCenterVisuals(state);
+    };
   });
   document.querySelectorAll("[data-cc-bitrate]").forEach((btn) => {
     btn.onclick = () => {

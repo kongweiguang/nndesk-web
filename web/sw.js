@@ -27,6 +27,7 @@ const PRECACHE_URLS = [
   "./files.js",
   "./input_ime.js",
   "./input.js",
+  "./wheel.js",
   "./popout.js",
   "./ui_icons.js",
   "./ui_console.js",

@@ -43,6 +43,7 @@ export function loadServerSettings() {
     customIceUser: "",
     customIceCredential: "",
     theme: "system",
+    macWheelPercent: 75,
     swapCtrlCmd: true,
   };
   try {

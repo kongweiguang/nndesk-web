@@ -424,6 +424,7 @@ function mountSessionControllers() {
     getHostName: () => state.remoteHostName,
     getActiveDisplayId: () => state.activeDisplayId,
     getRemoteOs: () => state.remoteOs,
+    getMacWheelPercent: () => state.settings.macWheelPercent,
     getTransport: () => state.transport,
     isViewOnly: () => !canMutateRemote(),
     shouldSwapCtrlCmd: () => state.settings.swapCtrlCmd !== false,
@@ -451,6 +452,7 @@ function mountSessionControllers() {
     canvas: $("remote-canvas"), imeInput: $("ime-proxy"),
     getTransport: () => state.transport, getActiveDisplayId: () => state.activeDisplayId,
     getRemoteOs: () => state.remoteOs, getLocalOs: () => detectBrowserOs(),
+    getMacWheelPercent: () => state.settings.macWheelPercent,
     isSessionActive: () => isInputCaptured(), isViewOnly: () => !canMutateRemote(),
     shouldSwapCtrlCmd: () => state.settings.swapCtrlCmd !== false,
     onLocalShortcut: (code) => {
