@@ -290,7 +290,7 @@ button, input, select { font-family: inherit; font-size: var(--text-sm); color: 
 .tool-card-arrow { color: var(--subtle); font-size: 16px; flex-shrink: 0; }
 
 /* 快速连接命令条、最近胶囊与能力清单 */
-.assist-bar { display: grid; grid-template-columns: 1fr 146px auto; gap: 8px; align-items: center; }
+.assist-bar { display: grid; grid-template-columns: 1fr 168px auto; gap: 8px; align-items: center; }
 .chip-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; }
 .chip {
   display: inline-flex; align-items: center; gap: 4px; height: 26px; padding: 0 6px 0 10px;

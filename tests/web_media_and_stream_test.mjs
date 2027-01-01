@@ -1410,7 +1410,7 @@ test("Web 布局与桌面端同步契约及 Service Worker 预缓存完整性检
   assert.equal(html.includes("全部设备"), false);
   assert.ok(html.includes('id="btn-nav-settings"'));
   assert.ok(html.includes('id="local-ep-display" class="field mono" readonly value="" placeholder="首次连接或登录时生成"'));
-  assert.ok(html.includes('placeholder="验证码 / PIN / 无人值守密码"'));
+  assert.ok(html.includes('placeholder="验证码 / 密码"'));
   assert.ok(html.includes("6 位数字会自动兼容临时 PIN 与无人值守密码"));
   // 2. 控制中心为三分段（画质 / 视图 / 工具）+ 固定底栏，HUD 为双列网格
   assert.ok(html.includes('data-cc-tab="quality"'));

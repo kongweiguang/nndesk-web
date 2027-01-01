@@ -215,28 +215,35 @@ export function renderDisplayTabs(state, onSelectDisplay) {
  * 连接中或首帧未达前严格使用 `"--"` 诚实占位，绝不显示虚假 `0 fps / 0.0 ms`。
  */
 export function updateSignalAndHud(state) {
-  const elapsed = state.sessionStartAt ? formatDuration(performance.now() - state.sessionStartAt) : "00:00:00";
-  $("sess-timer").textContent = elapsed;
-  $("hud-time").textContent = elapsed;
-
   const t = state.telemetry;
   const isConnecting = t.linkMode === "connecting";
-  const pathText =
-    t.linkMode === "p2p_lan"
-      ? "P2P 局域网"
-      : t.linkMode === "p2p_wan"
-        ? "WebRTC P2P"
-        : t.linkMode === "relay"
-          ? "加密中继"
-          : "连接中";
-  $("sig-bars").className = `sig-bars${isConnecting ? " connecting" : t.p2pActive ? "" : " relay"}`;
-  $("hud-dot").className = `dot${isConnecting ? "" : t.p2pActive ? " online" : " warning"}`;
+  const isTakenOver = t.linkMode === "taken_over";
+  const isDisconnected = t.linkMode === "disconnected";
+  const isTerminal = isTakenOver || isDisconnected;
+  const isInactive = isConnecting || isTerminal;
+  const pathText = isTakenOver
+    ? "已接管"
+    : isDisconnected
+      ? "已断开"
+      : t.linkMode === "p2p_lan"
+        ? "P2P 局域网"
+        : t.linkMode === "p2p_wan"
+          ? "WebRTC P2P"
+          : t.linkMode === "relay"
+            ? "加密中继"
+            : "连接中";
+  const elapsed = state.sessionStartAt ? formatDuration(performance.now() - state.sessionStartAt) : "00:00:00";
+  // 终止态（被接管/已断开）不再继续显示活跃绿灯与递增计时，直接展示中性状态文案。
+  $("sess-timer").textContent = isTerminal ? pathText : elapsed;
+  $("hud-time").textContent = isTerminal ? pathText : elapsed;
+  $("sig-bars").className = `sig-bars${isInactive ? " connecting" : t.p2pActive ? "" : " relay"}`;
+  $("hud-dot").className = `dot${isInactive ? "" : t.p2pActive ? " online" : " warning"}`;
 
   const dec = state.decoders.get(state.activeDisplayId);
   const stats = dec
     ? dec.snapshotStats()
     : { fps: 0, bitrateMbps: 0, decodeMs: 0, width: 0, height: 0, codecName: "--" };
-  const hasFrame = stats.width > 0 && !isConnecting;
+  const hasFrame = stats.width > 0 && !isInactive;
   const frameRates = hasFrame
     ? `接收 ${stats.receivedFps} / 解码 ${stats.fps} / 绘制 ${stats.presentedFps} 帧/秒`
     : "接收 -- / 解码 -- / 绘制 -- 帧/秒";
@@ -247,7 +254,7 @@ export function updateSignalAndHud(state) {
   $("hud-fps").textContent = hasFrame ? `${stats.presentedFps} fps` : "--";
   $("hud-fps").title = hasFrame ? frameRates : "";
   $("hud-bitrate").textContent = bitrate;
-  $("hud-rtt").textContent = !isConnecting && t.rttMs > 0 ? `${t.rttMs} ms` : "--";
+  $("hud-rtt").textContent = !isInactive && t.rttMs > 0 ? `${t.rttMs} ms` : "--";
   $("hud-frm").textContent = hasFrame && frmMs > 0 ? `${frmMs.toFixed(1)} ms` : "--";
   $("hud-frm").className = !hasFrame ? "" : frmMs > 35 ? "hud-danger" : frmMs > 18 ? "hud-warn" : "";
   $("hud-codec").textContent = hasFrame ? `${stats.codecName} · WebCodecs` : "--";
@@ -259,13 +266,17 @@ export function updateSignalAndHud(state) {
       : "等待画面";
   }
 
-  $("net-detail-lines").textContent = isConnecting
-    ? "状态：正在建立端到端加密通道...\n延迟：--   编码：--   帧率：--"
-    : `路径：${pathText}   延迟：${t.rttMs > 0 ? `${t.rttMs} ms` : "--"}\n` +
-      `编码 ${hasFrame ? stats.codecName : "--"} · ${frameRates}\n` +
-      `视频 ${bitrate} · 上限 ${state.qualityProfile.maxBitrateKbps / 1000} Mbps\n` +
-      `上次收帧 ${stats.lastPacketAgeMs == null ? "--" : stats.lastPacketAgeMs + " ms 前"} · 上次绘制 ${stats.lastPresentedAgeMs == null ? "--" : stats.lastPresentedAgeMs + " ms 前"}\n` +
-      `帧耗时：${hasFrame ? `${frmMs.toFixed(1)} ms (编码 ${(t.hostEncodeMs || 0).toFixed(1)} + 解码 ${stats.decodeMs.toFixed(1)})` : "--"}`;
+  $("net-detail-lines").textContent = isTakenOver
+    ? "状态：当前会话已被您的另一台设备接管，已停止音视频与输入。"
+    : isDisconnected
+      ? "状态：连接已断开，已停止音视频与输入。"
+      : isConnecting
+        ? "状态：正在建立端到端加密通道...\n延迟：--   编码：--   帧率：--"
+        : `路径：${pathText}   延迟：${t.rttMs > 0 ? `${t.rttMs} ms` : "--"}\n` +
+          `编码 ${hasFrame ? stats.codecName : "--"} · ${frameRates}\n` +
+          `视频 ${bitrate} · 上限 ${state.qualityProfile.maxBitrateKbps / 1000} Mbps\n` +
+          `上次收帧 ${stats.lastPacketAgeMs == null ? "--" : stats.lastPacketAgeMs + " ms 前"} · 上次绘制 ${stats.lastPresentedAgeMs == null ? "--" : stats.lastPresentedAgeMs + " ms 前"}\n` +
+          `帧耗时：${hasFrame ? `${frmMs.toFixed(1)} ms (编码 ${(t.hostEncodeMs || 0).toFixed(1)} + 解码 ${stats.decodeMs.toFixed(1)})` : "--"}`;
 }
 
 /**

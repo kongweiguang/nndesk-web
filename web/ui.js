@@ -365,7 +365,7 @@ async function startSession(sessionOpts) {
         updateSignalAndHud(state);
       },
       onTakenOver: ({ byClientName }) => {
-        // 被接管后立即停音视频、释放输入并销毁解码器，绝不触发任何自动重连防止双端互踢。
+        // 被接管后立即停音视频、释放输入并销毁解码器，同时切换顶栏与 HUD 为中性终止态，严禁自动重连。
         if (state.timerInterval) clearInterval(state.timerInterval);
         state.timerInterval = null;
         state.files?.abortAll();
@@ -375,6 +375,8 @@ async function startSession(sessionOpts) {
         state.audio.stop();
         for (const dec of state.decoders.values()) dec.close();
         state.decoders.clear();
+        state.telemetry = { linkMode: "taken_over", p2pActive: false, rttMs: 0, hostEncodeMs: 0 };
+        updateSignalAndHud(state);
         resetCursorOwnership();
         closePopovers();
         closeFileDrawer();
@@ -384,8 +386,12 @@ async function startSession(sessionOpts) {
         $("stage-banner").hidden = false;
       },
       onDisconnected: (reason) => {
-        // 远端断连不等待用户点击返回：立即作废解码代次并停掉所有已排程音频，防止残留声音。
+        // 远端断连不等待用户点击返回：立即停计时器、作废解码代次并停掉已排程音频，HUD 切为已断开。
+        if (state.timerInterval) clearInterval(state.timerInterval);
+        state.timerInterval = null;
         state.audio.stop();
+        state.telemetry = { linkMode: "disconnected", p2pActive: false, rttMs: 0, hostEncodeMs: 0 };
+        updateSignalAndHud(state);
         resetCursorOwnership();
         $("stage-banner-text").textContent = `连接已断开：${reason || "远端结束会话"}`;
         $("btn-banner-action").textContent = "返回控制台";

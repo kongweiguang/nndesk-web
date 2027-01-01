@@ -192,4 +192,48 @@ test("takeover_modal 严格判定接管许可、防 XSS、支持取消/Esc 与�
   assert.ok(html.includes('id="modal-takeover-confirm"'));
   assert.ok(html.includes('id="takeover-holder-name"'));
   assert.ok(html.includes('id="btn-takeover-confirm"'));
+  assert.ok(html.includes('placeholder="验证码 / 密码"'));
+});
+
+test("updateSignalAndHud 在 taken_over 与 disconnected 终止态切换为中性已接管/已断开并清空实时指标", async () => {
+  const els = new Map();
+  const getEl = (id) => {
+    if (!els.has(id)) els.set(id, fakeElement());
+    return els.get(id);
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = { getElementById: getEl };
+  try {
+    const { updateSignalAndHud } = await import("../web/ui_session_panels.js");
+    const decoders = new Map([[0, { snapshotStats: () => ({ width: 2560, height: 1440, presentedFps: 60, receivedFps: 60, fps: 60, bitrateMbps: 12.3, decodeMs: 2.1, codecName: "H.264" }) }]]);
+    const state = {
+      sessionStartAt: performance.now() - 5000,
+      activeDisplayId: 0,
+      decoders,
+      qualityProfile: { maxBitrateKbps: 14000 },
+      telemetry: { linkMode: "taken_over", p2pActive: false, rttMs: 0, hostEncodeMs: 0 },
+    };
+    updateSignalAndHud(state);
+    assert.equal(getEl("sess-timer").textContent, "已接管");
+    assert.equal(getEl("hud-time").textContent, "已接管");
+    assert.equal(getEl("hud-path").textContent, "已接管");
+    assert.equal(getEl("sig-bars").className, "sig-bars connecting");
+    assert.equal(getEl("hud-dot").className, "dot");
+    assert.equal(getEl("hud-fps").textContent, "--");
+    assert.equal(getEl("hud-bitrate").textContent, "--");
+    assert.equal(getEl("hud-rtt").textContent, "--");
+    assert.equal(getEl("hud-res").textContent, "--×--");
+    assert.match(getEl("net-detail-lines").textContent, /接管/);
+
+    state.telemetry = { linkMode: "disconnected", p2pActive: false, rttMs: 0, hostEncodeMs: 0 };
+    updateSignalAndHud(state);
+    assert.equal(getEl("sess-timer").textContent, "已断开");
+    assert.equal(getEl("hud-path").textContent, "已断开");
+    assert.equal(getEl("sig-bars").className, "sig-bars connecting");
+    assert.equal(getEl("hud-dot").className, "dot");
+    assert.match(getEl("net-detail-lines").textContent, /断开/);
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
 });
