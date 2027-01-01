@@ -63,7 +63,11 @@ export class DisplayVideoDecoder {
     this.hevcFailCount = 0;
     this.avcAcceleration = "prefer-hardware";
     this.awaitingFirstOutput = false;
-    this.lastWireSeq = null;
+    // 仅在帧真正提交给 dec.decode() 成功后推进水位，防止 WebRTC 乱序 P 帧先到反杀关键帧。
+    this.lastAcceptedSeq = null;
+    // 健康同配置流遇到低序号完整 IDR 时暂存单槽候选，仅连续下一帧确认对端流重启后才无缝重锚。
+    this.rewindCandidateSeq = null;
+    this.rewindCandidatePacket = null;
     this.closed = false;
 
     this.lastIdrReqAt = null;
@@ -146,6 +150,8 @@ export class DisplayVideoDecoder {
     this.decoder = null;
     this.configuredCodec = 0;
     this.waitingForKey = true;
+    this.rewindCandidateSeq = null;
+    this.rewindCandidatePacket = null;
     this.stalledChunks = 0;
     this.stalledSinceAt = 0;
     this.pendingFrames.clear();
@@ -168,21 +174,18 @@ export class DisplayVideoDecoder {
   /**
    * 喂入单帧 Annex-B 载荷（来自 QUIC Plane 2 或 WebRTC `nndesk-media`）。
    */
-  decodePacket({ frameSeq, codec, flags, timestampUs, payload }) {
+  decodePacket(packet, replayingCandidate = false) {
+    if (!packet) return;
+    const { frameSeq, codec, flags, timestampUs, payload } = packet;
     if (this.closed || !payload || payload.length === 0) return;
 
     const now = performance.now();
-    // 同一会话、同一屏的线缆帧号单调递增。新 GoP 或传输路径生效后，旧尾帧不能回灌解码器。
     // 保留没有序号的旧调用，已有的 u64 序号始终用 BigInt 比较，避免越过 2^53 后发生碰撞。
+    let seq = null;
     if (frameSeq != null && frameSeq !== "") {
-      let seq;
       try { seq = BigInt(frameSeq); } catch { return; }
-      if (this.lastWireSeq !== null && seq <= this.lastWireSeq) return;
-      this.lastWireSeq = seq;
     }
 
-    // 只统计当前屏幕首次接纳的视频帧，不把旧流尾帧算作当前接收帧率。
-    this.stats.receive(now, payload.length, (flags & FRAME_FLAG_KEYFRAME) !== 0);
     const nalus = splitAnnexBNalus(payload);
     if (nalus.length === 0) return;
 
@@ -192,6 +195,7 @@ export class DisplayVideoDecoder {
     let sps = null;
     let pps = null;
     let hasIdr = (flags & FRAME_FLAG_KEYFRAME) !== 0;
+    let hasIdrNal = false;
     const slices = [];
 
     for (const nalu of nalus) {
@@ -201,7 +205,10 @@ export class DisplayVideoDecoder {
         else if (nt === 33) sps = nalu;
         else if (nt === 34) pps = nalu;
         else if (nt <= 9 || (nt >= 16 && nt <= 21)) {
-          if (nt >= 16 && nt <= 21) hasIdr = true;
+          if (nt >= 16 && nt <= 21) {
+            hasIdr = true;
+            hasIdrNal = true;
+          }
           slices.push(nalu);
         }
       } else {
@@ -209,42 +216,98 @@ export class DisplayVideoDecoder {
         if (nt === 7) sps = nalu;
         else if (nt === 8) pps = nalu;
         else if (nt === 1 || nt === 5) {
-          if (nt === 5) hasIdr = true;
+          if (nt === 5) {
+            hasIdr = true;
+            hasIdrNal = true;
+          }
           slices.push(nalu);
         }
+      }
+    }
+
+    let needConfig = false;
+    if (isHevc && vps && sps && pps) {
+      needConfig =
+        this.configuredCodec !== WIRE_CODEC_HEVC ||
+        !bytesEqual(vps, this.lastVps) ||
+        !bytesEqual(sps, this.lastSps) ||
+        !bytesEqual(pps, this.lastPps);
+    } else if (!isHevc && sps && pps) {
+      needConfig =
+        this.configuredCodec !== WIRE_CODEC_H264 ||
+        !bytesEqual(sps, this.lastSps) ||
+        !bytesEqual(pps, this.lastPps);
+    }
+
+    const packetHasParams = isHevc ? Boolean(vps && sps && pps) : Boolean(sps && pps);
+    const sameCodecConfigured =
+      this.decoder?.state === "configured" && this.configuredCodec === codec;
+    const isCompleteKey =
+      hasIdrNal && slices.length > 0 && (packetHasParams || (sameCodecConfigured && !needConfig));
+
+    // 基于“已接纳水位”校验序号，绝不让未解的乱序 P 帧污染水位或挡住对端重启后的真 IDR。
+    if (!replayingCandidate && seq !== null && this.lastAcceptedSeq !== null) {
+      if (!isCompleteKey) {
+        if (this.rewindCandidateSeq !== null && seq === this.rewindCandidateSeq + 1n) {
+          const candidate = this.rewindCandidatePacket;
+          this.rewindCandidateSeq = null;
+          this.rewindCandidatePacket = null;
+          if (candidate) {
+            this.decodePacket(candidate, true);
+            if (this.waitingForKey || this.lastAcceptedSeq === null || seq !== this.lastAcceptedSeq + 1n) {
+              return;
+            }
+          } else {
+            this.waitingForKey = true;
+            this.requestIdrThrottled();
+            return;
+          }
+        } else if (seq <= this.lastAcceptedSeq) {
+          return;
+        } else if (seq > this.lastAcceptedSeq + 1n) {
+          this.waitingForKey = true;
+          this.rewindCandidateSeq = null;
+          this.rewindCandidatePacket = null;
+          this.requestIdrThrottled();
+          return;
+        } else {
+          this.rewindCandidateSeq = null;
+          this.rewindCandidatePacket = null;
+        }
+      } else if (seq === this.lastAcceptedSeq) {
+        return;
+      } else if (seq < this.lastAcceptedSeq) {
+        if (
+          this.waitingForKey ||
+          needConfig ||
+          (this.rewindCandidateSeq !== null && seq === this.rewindCandidateSeq + 1n)
+        ) {
+          this.rewindCandidateSeq = null;
+          this.rewindCandidatePacket = null;
+        } else {
+          this.rewindCandidateSeq = seq;
+          this.rewindCandidatePacket = packet;
+          return;
+        }
+      } else {
+        this.rewindCandidateSeq = null;
+        this.rewindCandidatePacket = null;
       }
     }
 
     const dec = this.ensureDecoder();
     if (!dec) return;
 
-    let needConfig = false;
-    if (isHevc && vps && sps && pps) {
-      if (
-        this.configuredCodec !== WIRE_CODEC_HEVC ||
-        !bytesEqual(vps, this.lastVps) ||
-        !bytesEqual(sps, this.lastSps) ||
-        !bytesEqual(pps, this.lastPps)
-      ) {
+    if (needConfig) {
+      if (isHevc) {
         this.lastVps = new Uint8Array(vps);
         this.lastSps = new Uint8Array(sps);
         this.lastPps = new Uint8Array(pps);
-        needConfig = true;
-      }
-    } else if (!isHevc && sps && pps) {
-      if (
-        this.configuredCodec !== WIRE_CODEC_H264 ||
-        !bytesEqual(sps, this.lastSps) ||
-        !bytesEqual(pps, this.lastPps)
-      ) {
+      } else {
         this.lastVps = null;
         this.lastSps = new Uint8Array(sps);
         this.lastPps = new Uint8Array(pps);
-        needConfig = true;
       }
-    }
-
-    if (needConfig) {
       try {
         const cfg = isHevc
           ? buildHevcConfig(this.lastVps, this.lastSps, this.lastPps)
@@ -305,6 +368,9 @@ export class DisplayVideoDecoder {
           data: packLengthPrefixedNalus(slices),
         })
       );
+      // 仅在真正提交解码后推进水位和接收统计，不把迟到或被丢弃的帧算作当前流。
+      if (seq !== null) this.lastAcceptedSeq = seq;
+      this.stats.receive(now, payload.length, hasIdr);
       if (this.stalledChunks === 0) this.stalledSinceAt = now;
       this.stalledChunks += 1;
       if (hasIdr) this.waitingForKey = false;
@@ -341,6 +407,8 @@ export class DisplayVideoDecoder {
       if (this.decoder && this.decoder.state !== "closed") this.decoder.close();
     } catch {}
     this.decoder = null;
+    this.rewindCandidateSeq = null;
+    this.rewindCandidatePacket = null;
     this.pendingFrames.clear();
   }
 }
