@@ -55,8 +55,8 @@ Deploy the static bundle directly on [**nnDesk Server**](https://github.com/kong
 2. Extract and pass the directory to [**nnDesk Server**](https://github.com/kongweiguang/nndesk-server):
 
 ```bash
-tar -xzf nndesk-web-v0.1.33-dist.tar.gz
-nndesk-server --web-dir ./nndesk-web-v0.1.33
+tar -xzf nndesk-web-v0.2.0-dist.tar.gz
+nndesk-server --web-dir ./nndesk-web-v0.2.0
 ```
 
 3. Open `https://<your-server>/web/` in any modern Chromium/WebCodecs-capable browser (or `http://localhost:21116/web/` locally).
