@@ -5,9 +5,15 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use nndesk_proto::{BulkChannelKind, MAX_BULK_FRAME_BYTES, MAX_VIDEO_PAYLOAD_BYTES};
+use nndesk_proto::{
+    BulkChannelKind, ControlMessage, KeyState, MAX_BULK_FRAME_BYTES, MAX_VIDEO_PAYLOAD_BYTES,
+    ModifierFlags, MouseButton, ReliableInputEvent, WebRtcSignalKind, encode_control_frame,
+};
 use nndesk_web::codec::{
     encode_file_chunk_bulk_frame, encode_mouse_button_frame, wrap_webrtc_bulk_framed,
+};
+use nndesk_web::control_queue::{
+    NORMAL_CONTROL_CAPACITY, bounded_control_channel, is_critical_control_frame,
 };
 use nndesk_web::stream_guard::{
     AsyncChunkReader, INITIAL_FRAME_BUFFER_CAP, JS_MAX_SAFE_INTEGER,
@@ -215,4 +221,109 @@ fn codec_input_guards_and_zero_reencode_bulk_wrap() {
         .is_err()
     );
     assert!(wrap_webrtc_bulk_framed(255, 5, &framed).is_err());
+}
+
+/// Finding 3.2：普通通道填满 192 槽后，KeyUp/MouseButtonUp/ReleaseAllModifiers/SwitchDisplay/Pong/WebRtcSignal
+/// 仍必须成功进入预留 64 槽，且接收端严格优先排空关键控制帧。
+#[tokio::test]
+async fn critical_control_frames_bypass_saturated_normal_queue() {
+    let key_down = encode_control_frame(&ControlMessage::InputReliable(ReliableInputEvent::Key {
+        scancode: 0x1e,
+        hid_usage: Some(0x04),
+        state: KeyState::Pressed,
+        modifiers: ModifierFlags(0),
+    }))
+    .expect("encode key down");
+    let key_up = encode_control_frame(&ControlMessage::InputReliable(ReliableInputEvent::Key {
+        scancode: 0x1e,
+        hid_usage: Some(0x04),
+        state: KeyState::Released,
+        modifiers: ModifierFlags(0),
+    }))
+    .expect("encode key up");
+    let mouse_up = encode_control_frame(&ControlMessage::InputReliable(
+        ReliableInputEvent::MouseButton {
+            button: MouseButton::Left,
+            state: KeyState::Released,
+            display_id: 0,
+            pos: None,
+        },
+    ))
+    .expect("encode mouse up");
+    let release_all = encode_control_frame(&ControlMessage::InputReliable(
+        ReliableInputEvent::ReleaseAllModifiers,
+    ))
+    .expect("encode release all");
+    let switch_disp = encode_control_frame(&ControlMessage::SwitchDisplay { display_id: 1 })
+        .expect("encode switch display");
+    let pong = encode_control_frame(&ControlMessage::Pong {
+        seq: 1,
+        client_ts_us: 10,
+        host_rx_us: 20,
+    })
+    .expect("encode pong");
+    let signal = encode_control_frame(&ControlMessage::WebRtcSignal {
+        kind: WebRtcSignalKind::FallbackRelay,
+        payload: "test".to_owned(),
+        mid: None,
+        mline_index: None,
+    })
+    .expect("encode signal");
+    let wheel = encode_control_frame(&ControlMessage::InputReliable(
+        ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: -120,
+            high_resolution: false,
+        },
+    ))
+    .expect("encode wheel");
+
+    assert!(!is_critical_control_frame(&key_down));
+    assert!(!is_critical_control_frame(&wheel));
+    for crit in [
+        &key_up,
+        &mouse_up,
+        &release_all,
+        &switch_disp,
+        &pong,
+        &signal,
+    ] {
+        assert!(is_critical_control_frame(crit));
+    }
+
+    let (tx, mut rx) = bounded_control_channel();
+    for _ in 0..NORMAL_CONTROL_CAPACITY {
+        tx.try_send(wheel.clone()).expect("normal slot available");
+    }
+    assert!(
+        tx.try_send(wheel.clone()).is_err(),
+        "normal queue must cap at 192"
+    );
+
+    for crit in [
+        &key_up,
+        &mouse_up,
+        &release_all,
+        &switch_disp,
+        &pong,
+        &signal,
+    ] {
+        tx.try_send(crit.clone())
+            .expect("critical reserve must accept");
+    }
+
+    // 接收端必须先按序吐出全部 6 帧关键控制消息，再排空普通队列。
+    let mut drained = Vec::new();
+    drop(tx);
+    while let Some(frame) = rx.recv().await {
+        drained.push(frame);
+    }
+    assert_eq!(drained.len(), NORMAL_CONTROL_CAPACITY + 6);
+    assert_eq!(&drained[0], &key_up);
+    assert_eq!(&drained[1], &mouse_up);
+    assert_eq!(&drained[2], &release_all);
+    assert_eq!(&drained[3], &switch_disp);
+    assert_eq!(&drained[4], &pong);
+    assert_eq!(&drained[5], &signal);
+    assert_eq!(&drained[6], &wheel);
 }

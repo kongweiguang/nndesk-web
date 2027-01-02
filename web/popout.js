@@ -302,6 +302,7 @@ export class SessionPopoutManager {
     const localOs = detectBrowserOs();
     const wheel = new WheelInput(this);
     const pressedButtons = new Set();
+    const pressedKeys = new Map();
     let mouseSeq = 1;
     let lastCoord = { x: 0.5, y: 0.5 };
 
@@ -309,6 +310,15 @@ export class SessionPopoutManager {
       wheel.reset();
       const transport = this.getTransport();
       const disp = this.getActiveDisplayId();
+      const remoteOs = this.getRemoteOs();
+      const swap = Boolean(this.shouldSwapCtrlCmd());
+      for (const [code, mods] of Array.from(pressedKeys.entries())) {
+        pressedKeys.delete(code);
+        if (transport?.wasm && !transport.closed) {
+          const up = transport.wasm.wasm_encode_key_frame(code, false, mods || 0, localOs, remoteOs, swap);
+          if (up) transport.sendControlBytes(up);
+        }
+      }
       for (const btn of Array.from(pressedButtons)) {
         pressedButtons.delete(btn);
         if (transport?.wasm && !transport.closed) {
@@ -376,19 +386,38 @@ export class SessionPopoutManager {
       { passive: false }
     );
     const onPipKey = (e, pressed) => {
+      if (!pressed && e.code && pressedKeys.has(e.code)) {
+        const mods = pressedKeys.get(e.code);
+        pressedKeys.delete(e.code);
+        const transport = this.getTransport();
+        if (transport?.wasm && !transport.closed) {
+          const up = transport.wasm.wasm_encode_key_frame(
+            e.code,
+            false,
+            mods || 0,
+            localOs,
+            this.getRemoteOs(),
+            Boolean(this.shouldSwapCtrlCmd())
+          );
+          if (up) transport.sendControlBytes(up);
+        }
+        return;
+      }
       if (e.isComposing || e.keyCode === 229 || !e.code || this.isViewOnly()) return;
       const transport = this.getTransport();
       if (!transport?.wasm) return;
+      const mods = buildModifierBits(e);
       const frame = transport.wasm.wasm_encode_key_frame(
         e.code,
         pressed,
-        buildModifierBits(e),
+        mods,
         localOs,
         this.getRemoteOs(),
         Boolean(this.shouldSwapCtrlCmd())
       );
       if (frame) {
         e.preventDefault();
+        if (pressed) pressedKeys.set(e.code, mods);
         transport.sendControlBytes(frame);
       }
     };

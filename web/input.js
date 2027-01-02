@@ -32,6 +32,8 @@ export class RemoteInputController {
     this.latchedMods = 0;
     this.touchMode = "pointer"; // "pointer" | "scroll"
     this.pressedButtons = new Set();
+    // 对称追踪已下发按下的非修饰/修饰物理键，确保焦点切走/组词/切观看模式后仍能补发 KeyUp 防卡键。
+    this.pressedKeys = new Map();
     this.lastCoord = { x: 0.5, y: 0.5 };
     this.lastClipHash = "";
     this.pasteSyncInFlight = false;
@@ -87,7 +89,32 @@ export class RemoteInputController {
   }
 
   /**
-   * 主动释放全部按住的鼠标按键并发送 `ReleaseAllModifiers`，彻底杜绝远端卡键/卡拖拽。
+   * 释放当前全部处于按下态的远端物理键（不依赖焦点或输入法状态），杜绝非修饰键卡住连发。
+   */
+  releaseAllPressedKeys() {
+    if (!this.pressedKeys.size) return;
+    const transport = this.getTransport();
+    const localOs = this.getLocalOs();
+    const remoteOs = this.getRemoteOs();
+    const swap = this.shouldSwapCtrlCmd();
+    for (const [code, info] of Array.from(this.pressedKeys.entries())) {
+      this.pressedKeys.delete(code);
+      if (transport?.wasm && !transport.closed) {
+        const up = transport.wasm.wasm_encode_key_frame(code, false, info?.mods || 0, localOs, remoteOs, swap);
+        if (up) transport.sendControlBytes(up);
+      }
+    }
+  }
+
+  /**
+   * 同步控制权限变迁：一旦失去操控权（切仅观看模式）立刻补发全部抬键/抬鼠与修饰键释放。
+   */
+  setCanControl(canControl) {
+    if (!canControl) this.releaseAllModifiers();
+  }
+
+  /**
+   * 主动释放全部按住的物理键、鼠标按键并发送 `ReleaseAllModifiers`，彻底杜绝远端卡键/卡拖拽。
    */
   releaseAllModifiers() {
     this.wheel.reset();
@@ -98,8 +125,10 @@ export class RemoteInputController {
     const transport = this.getTransport();
     if (!transport?.wasm || transport.closed) {
       this.pressedButtons.clear();
+      this.pressedKeys.clear();
       return;
     }
+    this.releaseAllPressedKeys();
     this.releaseAllPressedButtons();
     transport.sendControlBytes(transport.wasm.wasm_encode_release_modifiers());
   }
@@ -440,6 +469,28 @@ export class RemoteInputController {
 
     // 物理键盘捕获提升至 window：仅当会话激活且焦点不在本地其他输入框时生效，彻底消除点顶栏后全键盘失灵
     const onKey = (e, pressed) => {
+      // 抬键优先对账 pressedKeys，抢在本地输入框/IME/观看模式早退前补发 KeyUp，杜绝远端卡键。
+      if (!pressed && e.code && this.pressedKeys.has(e.code)) {
+        const info = this.pressedKeys.get(e.code);
+        this.pressedKeys.delete(e.code);
+        const transport = this.getTransport();
+        if (transport?.wasm && !transport.closed) {
+          const mods = buildModifierBits(e, this.latchedMods);
+          const up = transport.wasm.wasm_encode_key_frame(
+            e.code,
+            false,
+            Number.isFinite(mods) ? mods : info?.mods || 0,
+            this.getLocalOs(),
+            this.getRemoteOs(),
+            this.shouldSwapCtrlCmd()
+          );
+          if (up) {
+            if (this.pasteSyncInFlight) this.pendingPasteQueue.push(up);
+            else transport.sendControlBytes(up);
+          }
+        }
+        return;
+      }
       if (this.isSessionActive && !this.isSessionActive()) return;
       if (isEditableLocalControl(document.activeElement, ime)) return;
       if (this.isComposing || e.isComposing || e.keyCode === 229 || !e.code) return;
@@ -465,7 +516,10 @@ export class RemoteInputController {
       );
       if (!frame) return;
       e.preventDefault();
-      if (pressed) this.lastPhysicalKeyAt = performance.now();
+      if (pressed) {
+        this.lastPhysicalKeyAt = performance.now();
+        this.pressedKeys.set(e.code, { mods });
+      }
       if (this.pasteSyncInFlight) {
         this.pendingPasteQueue.push(frame);
         return;

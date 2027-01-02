@@ -176,6 +176,20 @@ export class DisplayVideoDecoder {
     if (this.closed || !payload || payload.length === 0) return;
 
     const now = performance.now();
+    // 假死看门狗必须在 waitingForKey 等早退分支之前执行，防止连续丢包后硬解卡死永不触发重置（Finding 3.3）。
+    if (
+      this.decoder &&
+      this.decoder.state === "configured" &&
+      this.stalledChunks > 0 &&
+      this.stalledSinceAt > 0 &&
+      (this.stalledChunks >= 6 || this.decoder.decodeQueueSize > 0) &&
+      now - this.stalledSinceAt > 1500
+    ) {
+      console.warn(`[nnDesk WebCodecs] display ${this.displayId} 解码假死看门狗触发重置`);
+      this.resetAndRequestIdr();
+      return;
+    }
+
     // 保留没有序号的旧调用，已有的 u64 序号始终用 BigInt 比较并拒绝负数，避免越过 2^53 后碰撞。
     let seq = null;
     if (frameSeq != null && frameSeq !== "") {
@@ -345,12 +359,6 @@ export class DisplayVideoDecoder {
     if (!hasIdr && dec.decodeQueueSize > 6) {
       this.waitingForKey = true;
       this.requestIdrThrottled(500);
-      return;
-    }
-
-    if (this.stalledChunks >= 12 && this.stalledSinceAt > 0 && now - this.stalledSinceAt > 1500) {
-      console.warn(`[nnDesk WebCodecs] display ${this.displayId} 解码假死看门狗触发重置`);
-      this.resetAndRequestIdr();
       return;
     }
 

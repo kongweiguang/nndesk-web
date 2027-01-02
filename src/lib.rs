@@ -8,6 +8,7 @@
 
 pub mod codec;
 pub mod control_projection;
+pub mod control_queue;
 mod diagnosis;
 pub mod keymap_hid;
 pub mod path_sanitize;

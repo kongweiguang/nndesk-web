@@ -119,29 +119,49 @@ export function renderTransferList(state, tasks) {
     meta.append(detailSpan, speedSpan);
 
     item.append(head, track, meta);
-    if (t.state === "in_progress" || t.state === "handshaking") {
+    if (["queued", "in_progress", "handshaking"].includes(t.state)) {
       const cancelBtn = document.createElement("button");
       cancelBtn.type = "button";
       cancelBtn.className = "btn btn-sm btn-ghost";
       cancelBtn.textContent = "取消";
       cancelBtn.onclick = () => state.files?.cancelTask(t.id);
       item.appendChild(cancelBtn);
+    } else if (t.state === "failed" && typeof t.retry === "function") {
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button";
+      retryBtn.className = "btn btn-sm";
+      retryBtn.textContent = "重试";
+      retryBtn.onclick = () => {
+        if (!state.files) return;
+        Promise.resolve(t.retry()).catch((err) => {
+          retryBtn.disabled = false;
+          detailSpan.textContent = err?.message || String(err);
+        });
+      };
+      item.appendChild(retryBtn);
     }
     box.appendChild(item);
   }
 }
 
 /**
- * 加载并渲染远端文件浏览器目录（安全使用 `textContent` 防特殊文件名注入）。
+ * 加载并渲染远端文件浏览器目录（含加载中提示、超时保护与安全 `textContent` 防注入）。
  */
 export async function loadRemoteDir(state, showToast, path = "") {
   if (!state.files) return;
+  const box = $("fs-entry-list");
+  if (box) {
+    box.replaceChildren();
+    const loading = document.createElement("p");
+    loading.className = "hint";
+    loading.textContent = "正在加载远端目录...";
+    box.appendChild(loading);
+  }
   try {
     const listing = await state.files.browseRemote(path);
     state.fsPath = listing.path || "";
     state.fsParent = listing.parent || null;
     $("fs-current-path").textContent = state.fsPath || "此电脑";
-    const box = $("fs-entry-list");
     box.replaceChildren();
     for (const entry of listing.entries || []) {
       const row = document.createElement("div");

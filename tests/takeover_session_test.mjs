@@ -183,6 +183,7 @@ test("takeover_modal 严格判定接管许可、防 XSS、支持取消/Esc 与�
   cancelBtn.dispatch("click");
   assert.equal(backdrop.hidden, true);
   modal.open({ holderName: "Desk", reason: "", retryOpts: { rawTarget: "t4", forceTakeover: true } });
+  backdrop.dispatch("mousedown", { target: backdrop });
   backdrop.dispatch("click", { target: backdrop });
   assert.equal(backdrop.hidden, true);
   assert.equal(confirmed.length, 1);

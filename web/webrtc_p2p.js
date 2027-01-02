@@ -26,6 +26,7 @@ export const DC_KIND_AUDIO_DG = 0x02;
 export const DC_KIND_BULK = 0x03;
 
 const FRAME_FLAG_KEYFRAME = 0x01;
+const CTRL_MAX_BUFFERED_BYTES = 1024 * 1024;
 
 /**
  * 判断候选 IP 是否属于内网私网地址，用于区分 `p2p_lan` 与 `p2p_wan`。
@@ -273,15 +274,20 @@ export class WebRtcP2pUpgrade {
   }
 
   /**
-   * 尝试经 `nndesk-ctrl` 发送 15 KiB 分片控制帧；通道未就绪返回 `false`。
+   * 尝试经 `nndesk-ctrl` 发送 15 KiB 分片控制帧；通道未就绪或缓冲区超过 1 MiB 返回 `false` 以便回退中继。
    */
   trySendControl(framedBytes) {
     if (!this.active || !this.dcCtrl || this.dcCtrl.readyState !== "open") return false;
+    if ((this.dcCtrl.bufferedAmount || 0) > CTRL_MAX_BUFFERED_BYTES) {
+      console.warn("[nnDesk WebRTC] nndesk-ctrl 发送缓冲已高水位，交回 iroh 中继发送");
+      return false;
+    }
     try {
       const chunks = this.wasm.wasm_split_dc_chunks(DC_KIND_CONTROL, this.msgIdSeq++, framedBytes);
       for (const c of chunks) this.dcCtrl.send(c);
       return true;
-    } catch {
+    } catch (err) {
+      console.warn("[nnDesk WebRTC] 发送控制帧失败：", err);
       return false;
     }
   }

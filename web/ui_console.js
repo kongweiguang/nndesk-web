@@ -409,8 +409,12 @@ export function wireConsoleEvents({ state, applyTheme, showToast, startSession }
       }
     });
 
-  // 手工编辑任一输入框都清除自动拆填来源，确保用户输入的 6 位密码仍可自动回退。
-  const clearAssistAuthMethod = () => { delete $("assist-cred").dataset.authMethod; };
+  // 手工编辑任一输入框都清除自动拆填来源与旧连接错误，确保用户输入的 6 位密码仍可自动回退。
+  const clearAssistAuthMethod = () => {
+    delete $("assist-cred").dataset.authMethod;
+    const errEl = $("assist-error");
+    if (errEl) { errEl.textContent = ""; errEl.hidden = true; }
+  };
   $("assist-target").addEventListener("input", clearAssistAuthMethod);
   $("assist-cred").addEventListener("input", clearAssistAuthMethod);
   $("assist-target").addEventListener("paste", () => {

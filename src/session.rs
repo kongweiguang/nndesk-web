@@ -18,17 +18,18 @@ use nndesk_proto::{
     BulkChannelKind, DatagramPacket, MAX_BULK_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, PROTOCOL_ALPN,
     try_decode_control_frame_tolerant,
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::control_projection::control_message_to_js;
+use crate::control_queue::{ControlReceiver, ControlSender, bounded_control_channel};
 use crate::quic_crypto;
 use crate::session_auth::WebConnectConfig;
 use crate::session_dial::{DialAbort, dial_and_handshake};
 use crate::session_handshake::read_length_prefixed_frame;
 use crate::session_video::spawn_video_pump;
-use crate::stream_guard::{AsyncChunkReader, CONTROL_CHANNEL_CAPACITY};
+use crate::stream_guard::AsyncChunkReader;
 use crate::ticket::{generate_secret_key_hex, secret_key_from_hex};
 
 /// 浏览器本地持久化 Ed25519 私钥的 `localStorage` 键名（供 WASM 导出清理函数与加载共享）。
@@ -160,7 +161,7 @@ impl AsyncChunkReader for IrohChunkReader<'_> {
 pub struct NnDeskIrohSession {
     endpoint: Option<Endpoint>,
     conn: Option<Connection>,
-    ctrl_tx: Option<mpsc::Sender<Vec<u8>>>,
+    ctrl_tx: Option<ControlSender>,
     bootstrap_json: String,
     local_endpoint_id: String,
 }
@@ -265,7 +266,7 @@ impl NnDeskIrohSession {
         drop(abort);
 
         let bootstrap_json = serde_json::to_string(&bootstrap).unwrap_or_else(|_| "{}".to_owned());
-        let (ctrl_tx, ctrl_rx) = mpsc::channel::<Vec<u8>>(CONTROL_CHANNEL_CAPACITY);
+        let (ctrl_tx, ctrl_rx) = bounded_control_channel();
         spawn_background_pumps(
             conn.clone(),
             ctrl_send,
@@ -306,18 +307,13 @@ impl NnDeskIrohSession {
 
     /// 发送一条已编码的 Plane 0 控制帧（4B 长度前缀 + postcard 字节）。
     ///
-    /// 约束：使用有界通道与 `try_send`，避免网络拥塞或会话关闭后无限堆积内存（B10）。
+    /// 约束：使用总容量 256 的分级有界通道（64 槽专留给抬键/全释放/切屏/Pong/信令等关键帧），
+    /// 避免拥塞或关闭后无限堆积内存或丢弃释放类控制帧（B10 / Finding 3.2）。
     pub fn send_control_bytes(&self, framed: &[u8]) -> Result<(), JsValue> {
         let Some(tx) = &self.ctrl_tx else {
             return Err(js_err("Plane 0 控制通道已关闭"));
         };
-        match tx.try_send(framed.to_vec()) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                Err(js_err("Plane 0 控制通道已满，请稍后重试"))
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(js_err("Plane 0 控制通道已关闭")),
-        }
+        tx.try_send(framed.to_vec()).map_err(js_err)
     }
 
     /// 发送一条已编码的 Plane 1 QUIC Datagram（鼠标移动 / RTT 探测）。
@@ -374,7 +370,7 @@ fn spawn_background_pumps(
     conn: Connection,
     mut ctrl_send: SendStream,
     mut ctrl_recv: RecvStream,
-    mut ctrl_rx: mpsc::Receiver<Vec<u8>>,
+    mut ctrl_rx: ControlReceiver,
     callbacks: SessionCallbacks,
 ) {
     let SessionCallbacks {

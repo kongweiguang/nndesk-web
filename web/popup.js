@@ -33,6 +33,7 @@ let pendingFrame = null;
 let rafId = 0;
 let mouseSeq = 1;
 const pressedButtons = new Map();
+const pressedKeys = new Map();
 let lastCoord = { x: 0.5, y: 0.5 };
 let composing = false;
 let lastPhysicalKeyAt = 0;
@@ -220,14 +221,22 @@ canvas.addEventListener("drop", (e) => {
 
 // window 级捕获物理键盘：避免刚开窗、Alt+Tab 切回或点完顶栏按钮后键盘无响应
 function handleWindowKey(e, pressed) {
+  if (!pressed && e.code && pressedKeys.has(e.code)) {
+    const mods = pressedKeys.get(e.code);
+    pressedKeys.delete(e.code);
+    sendMaster({ type: "popup_key", code: e.code, pressed: false, mods: mods || 0, localOs });
+    return;
+  }
   if (composing || e.isComposing || e.keyCode === 229 || !e.code) return;
   e.preventDefault();
   if (pressed) lastPhysicalKeyAt = performance.now();
+  const mods = buildModifierBits(e);
+  if (pressed) pressedKeys.set(e.code, mods);
   const payload = {
     type: "popup_key",
     code: e.code,
     pressed,
-    mods: buildModifierBits(e),
+    mods,
     localOs,
   };
   if (pasteInFlight) {
@@ -268,6 +277,10 @@ bindImeSentinelInput({
  * 失焦或关窗前逐一补发所有按住的鼠标键抬起与修饰键全释放，杜绝远端卡拖拽或卡键。
  */
 function releaseDragAndModifiers() {
+  for (const [code, mods] of Array.from(pressedKeys.entries())) {
+    pressedKeys.delete(code);
+    sendMaster({ type: "popup_key", code, pressed: false, mods: mods || 0, localOs });
+  }
   for (const [btn, disp] of Array.from(pressedButtons.entries())) {
     pressedButtons.delete(btn);
     sendMaster({

@@ -75,7 +75,8 @@ const state = {
   viewOnly: false,
   qualityProfile: { maxBitrateKbps: 14_000, targetFps: 60 },
   ccTab: "quality",
-  hudVisible: true,
+  hudVisible: false,
+  lastSessionOpts: null,
   mobileFitActive: false,
   appsV2: [],
   appsV2Loaded: false,
@@ -88,6 +89,30 @@ const state = {
 
 let toastTimer = null;
 let takeoverModal = null;
+let lastCtrlErrToastAt = 0;
+
+/** 更新快速连接页持久化内联错误提示（空值自动隐藏）。 */
+function setAssistError(message) {
+  const el = $("assist-error");
+  if (!el) return;
+  const text = String(message || "").trim();
+  el.textContent = text;
+  el.hidden = !text;
+}
+
+/** 统一回收活跃会话计时器、在途文件、输入释放、音视频解码器与光标所有权（供断连/接管/关闭共用）。 */
+function teardownActiveSessionResources() {
+  if (state.timerInterval) clearInterval(state.timerInterval);
+  state.timerInterval = null;
+  state.files?.abortAll();
+  state.input?.releaseAllModifiers();
+  state.input?.destroy();
+  state.input = null;
+  state.audio.stop();
+  for (const dec of state.decoders.values()) dec.close();
+  state.decoders.clear();
+  resetCursorOwnership($("remote-canvas"));
+}
 
 /** 在底部展示非阻塞轻量提示 Toast。 */
 function showToast(msg, ms = 2600) {
@@ -301,7 +326,7 @@ function handleControlEvent(msg) {
     syncControlCenterVisuals(state);
     if (msg.MobileViewportFitAck.detail) showToast(msg.MobileViewportFitAck.detail);
   } else if (msg.RemoteFilesOffered?.files?.length) {
-    showToast(`远端复制了 ${msg.RemoteFilesOffered.files[0].file_name}，可在文件抽屉直接流式下载`, 3500);
+    showToast(`远端复制了 ${msg.RemoteFilesOffered.files[0].file_name}（Web 端请在文件浏览器中定位下载）`, 3500);
   }
 }
 
@@ -313,7 +338,9 @@ async function startSession(sessionOpts) {
     textMode = false, forceTakeover = false,
   } = sessionOpts;
   takeoverModal?.close();
+  setAssistError("");
   closeSession(false);
+  state.lastSessionOpts = { ...sessionOpts };
   // 关闭会话时即使 WASM 仍在加载、传输对象尚未创建，也要作废本次拨号。
   const attempt = new AbortController();
   state.connectAbort = attempt;
@@ -327,7 +354,7 @@ async function startSession(sessionOpts) {
   state.grantedFullControl = true;
   state.viewOnly = viewOnly;
   state.textMode = textMode;
-  if (textMode) state.qualityProfile.targetFps = 30;
+  state.qualityProfile.targetFps = textMode ? 30 : 60;
   syncMutationControls(state);
   updateSignalAndHud(state);
 
@@ -364,20 +391,18 @@ async function startSession(sessionOpts) {
         if (reason && reason !== "soft_timeout") showToast("P2P 通道中断，已无缝热回退至加密中继");
         updateSignalAndHud(state);
       },
+      onControlSendError: (err) => {
+        const now = performance.now();
+        if (now - lastCtrlErrToastAt >= 3000) {
+          lastCtrlErrToastAt = now;
+          showToast(`控制通道拥塞，部分操作未发送：${err?.message || err}`, 2800);
+        }
+      },
       onTakenOver: ({ byClientName }) => {
         // 被接管后立即停音视频、释放输入并销毁解码器，同时切换顶栏与 HUD 为中性终止态，严禁自动重连。
-        if (state.timerInterval) clearInterval(state.timerInterval);
-        state.timerInterval = null;
-        state.files?.abortAll();
-        state.input?.releaseAllModifiers();
-        state.input?.destroy();
-        state.input = null;
-        state.audio.stop();
-        for (const dec of state.decoders.values()) dec.close();
-        state.decoders.clear();
+        teardownActiveSessionResources();
         state.telemetry = { linkMode: "taken_over", p2pActive: false, rttMs: 0, hostEncodeMs: 0 };
         updateSignalAndHud(state);
-        resetCursorOwnership();
         closePopovers();
         closeFileDrawer();
         $("stage-banner-text").textContent = formatTakenOverMessage(byClientName);
@@ -386,18 +411,19 @@ async function startSession(sessionOpts) {
         $("stage-banner").hidden = false;
       },
       onDisconnected: (reason) => {
-        // 远端断连不等待用户点击返回：立即停计时器、作废解码代次并停掉已排程音频，HUD 切为已断开。
-        if (state.timerInterval) clearInterval(state.timerInterval);
-        state.timerInterval = null;
-        state.audio.stop();
+        // 远端断连不等待用户点击返回：复用统一清理停音视频与输入，并提供手动重新连接按钮。
+        teardownActiveSessionResources();
         state.telemetry = { linkMode: "disconnected", p2pActive: false, rttMs: 0, hostEncodeMs: 0 };
         updateSignalAndHud(state);
-        resetCursorOwnership();
+        closePopovers();
+        closeFileDrawer();
         $("stage-banner-text").textContent = `连接已断开：${reason || "远端结束会话"}`;
-        $("btn-banner-action").textContent = "返回控制台";
-        $("btn-banner-action").onclick = () => closeSession(true);
+        $("btn-banner-action").textContent = state.lastSessionOpts ? "重新连接" : "返回控制台";
+        $("btn-banner-action").onclick = () => {
+          if (state.lastSessionOpts) startSession(state.lastSessionOpts);
+          else closeSession(true);
+        };
         $("stage-banner").hidden = false;
-        state.input?.releaseAllModifiers();
       },
     }, wasm);
     state.transport = transport;
@@ -455,7 +481,9 @@ async function startSession(sessionOpts) {
       });
       return;
     }
-    showToast(`连接失败：${err?.message || err}`, 4200);
+    const msg = `连接失败：${err?.message || err}`;
+    setAssistError(msg);
+    showToast(msg, 4200);
   } finally {
     if (state.connectAbort === attempt) state.connectAbort = null;
   }
@@ -502,7 +530,12 @@ function mountSessionControllers() {
     shouldSwapCtrlCmd: () => state.settings.swapCtrlCmd !== false,
     onLocalShortcut: (code) => {
       if (code === "KeyF") toggleFullscreen();
-      else if (code === "KeyH") { state.hudVisible = !state.hudVisible; $("perf-hud").hidden = !state.hudVisible; syncControlCenterVisuals(state); }
+      else if (code === "KeyH") {
+        state.hudVisible = !state.hudVisible;
+        state.settings = saveServerSettings({ hudVisible: state.hudVisible });
+        $("perf-hud").hidden = !state.hudVisible;
+        syncControlCenterVisuals(state);
+      }
       else if (code === "KeyM") openPopover("control");
       else if (code === "ArrowLeft" || code === "ArrowRight") cycleDisplay(code === "ArrowLeft" ? -1 : 1);
     },
@@ -519,22 +552,15 @@ function closeSession(hideView = true) {
   state.connectAbort?.abort();
   state.connectAbort = null;
   abortLinkDiagnosis(state);
-  if (state.timerInterval) clearInterval(state.timerInterval);
-  state.timerInterval = null;
-  state.files?.abortAll();
-  state.input?.releaseAllModifiers();
-  state.input?.destroy();
-  state.input = null;
+  teardownActiveSessionResources();
   const canvas = $("remote-canvas");
-  resetCursorOwnership(canvas);
   state.popout?.destroy();
   state.popout = null;
-  for (const dec of state.decoders.values()) dec.close();
-  state.decoders.clear();
   state.transport?.close(false);
   state.transport = null;
   state.files = null;
   if (canvas) { canvas.width = 0; canvas.height = 0; }
+  $("connecting-card").hidden = true;
   $("stage-banner").hidden = true;
   resetSessionPanelsUi(state);
   closePopovers();
@@ -544,6 +570,7 @@ function closeSession(hideView = true) {
 
 /** 启动入口：注册 Service Worker、探测 WebCodecs/FSA 能力并初始化主控制台。 */
 async function bootstrapApp() {
+  state.hudVisible = state.settings.hudVisible === true;
   applyTheme(state.settings.theme);
   $("set-swap-mod").checked = state.settings.swapCtrlCmd !== false;
   takeoverModal = createTakeoverConfirmController({

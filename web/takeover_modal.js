@@ -30,6 +30,8 @@ export function createTakeoverConfirmController({
   onConfirm,
 }) {
   let pendingRetry = null;
+  let triggerEl = null;
+  let pointerStartedOnBackdrop = false;
 
   const close = () => {
     pendingRetry = null;
@@ -39,10 +41,14 @@ export function createTakeoverConfirmController({
       reasonEl.textContent = "";
       reasonEl.hidden = true;
     }
+    const prev = triggerEl;
+    triggerEl = null;
+    if (prev && typeof prev.focus === "function" && prev.isConnected !== false) prev.focus();
   };
 
   const open = ({ holderName, reason, retryOpts }) => {
     if (!backdrop) return false;
+    triggerEl = typeof document !== "undefined" ? document.activeElement : null;
     pendingRetry = retryOpts || null;
     const displayHolder = String(holderName || "").trim() || "另一台同账号设备";
     if (holderEl) holderEl.textContent = displayHolder;
@@ -60,8 +66,12 @@ export function createTakeoverConfirmController({
 
   cancelBtn?.addEventListener("click", close);
   closeBtn?.addEventListener("click", close);
+  backdrop?.addEventListener("mousedown", (event) => {
+    pointerStartedOnBackdrop = event.target === backdrop;
+  });
   backdrop?.addEventListener("click", (event) => {
-    if (event.target === backdrop) close();
+    if (pointerStartedOnBackdrop && event.target === backdrop) close();
+    pointerStartedOnBackdrop = false;
   });
   form?.addEventListener("submit", (event) => {
     event.preventDefault();

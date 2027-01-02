@@ -60,6 +60,26 @@ function setButtonBusyLabel(button, busy, busyText, idleText) {
   button.textContent = busy ? busyText : idleText;
 }
 
+/** 绑定遮罩仅在 `mousedown` 与 `click` 均落在遮罩自身时关闭，防止框选文本拖出意外关窗。 */
+function bindBackdropClose(backdrop, onClose) {
+  if (!backdrop) return;
+  let startedOnBackdrop = false;
+  backdrop.addEventListener("mousedown", (event) => {
+    startedOnBackdrop = event.target === backdrop;
+  });
+  backdrop.addEventListener("click", (event) => {
+    if (startedOnBackdrop && event.target === backdrop) onClose();
+    startedOnBackdrop = false;
+  });
+}
+
+/** 绑定弹层焦点恢复，关闭后归还至打开前触发控件。 */
+function restoreModalFocus(trigger) {
+  if (trigger && typeof trigger.focus === "function" && trigger.isConnected !== false) {
+    trigger.focus();
+  }
+}
+
 /**
  * 绑定主机工作台管理按钮、三个弹层以及设置页本机浏览器名称表单。
  * `selectedHost` 在调用时返回当前选中的受管主机，避免闭包缓存过期设备。
@@ -104,14 +124,19 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
   const renameClose = renameBackdrop?.querySelector?.('[data-modal-close="rename"]');
   let renameBusy = false;
   let renameTargetId = "";
+  let renameTrigger = null;
   const renameControls = [renameInput, renameSave, renameCancel, renameClose];
 
   const closeRename = () => {
     if (renameBusy || !renameBackdrop) return;
     renameBackdrop.hidden = true;
+    const prev = renameTrigger;
+    renameTrigger = null;
+    restoreModalFocus(prev);
   };
   const openRename = (device) => {
     if (!renameBackdrop || !renameInput) return;
+    renameTrigger = document.activeElement;
     renameTargetId = String(device.endpoint_id || "");
     renameInput.value = device.name || "";
     setInlineError(renameError, "");
@@ -125,9 +150,7 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
   });
   renameCancel?.addEventListener("click", closeRename);
   renameClose?.addEventListener("click", closeRename);
-  renameBackdrop?.addEventListener("click", (event) => {
-    if (event.target === renameBackdrop) closeRename();
-  });
+  bindBackdropClose(renameBackdrop, closeRename);
   renameForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (renameBusy) return;
@@ -174,6 +197,7 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
   const wolClose = wolBackdrop?.querySelector?.('[data-modal-close="wol"]');
   let wolBusy = false;
   let wolTargetId = "";
+  let wolTrigger = null;
   const wolControls = [
     wolMacInput,
     wolBroadcastInput,
@@ -188,9 +212,13 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
   const closeWol = () => {
     if (wolBusy || !wolBackdrop) return;
     wolBackdrop.hidden = true;
+    const prev = wolTrigger;
+    wolTrigger = null;
+    restoreModalFocus(prev);
   };
   const openWol = (device) => {
     if (!wolBackdrop) return;
+    wolTrigger = document.activeElement;
     wolTargetId = String(device.endpoint_id || "");
     if (wolMacInput) wolMacInput.value = device.wol_mac || "";
     if (wolBroadcastInput) {
@@ -221,9 +249,7 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
   });
   wolCancel?.addEventListener("click", closeWol);
   wolClose?.addEventListener("click", closeWol);
-  wolBackdrop?.addEventListener("click", (event) => {
-    if (event.target === wolBackdrop) closeWol();
-  });
+  bindBackdropClose(wolBackdrop, closeWol);
   wolForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (wolBusy) return;
@@ -298,14 +324,19 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
   const deleteClose = deleteBackdrop?.querySelector?.('[data-modal-close="delete"]');
   let deleteBusy = false;
   let deleteTargetId = "";
+  let deleteTrigger = null;
   const deleteControls = [deleteConfirm, deleteCancel, deleteClose];
 
   const closeDelete = () => {
     if (deleteBusy || !deleteBackdrop) return;
     deleteBackdrop.hidden = true;
+    const prev = deleteTrigger;
+    deleteTrigger = null;
+    restoreModalFocus(prev);
   };
   const openDelete = (device) => {
     if (!deleteBackdrop) return;
+    deleteTrigger = document.activeElement;
     deleteTargetId = String(device.endpoint_id || "");
     if (deleteName) deleteName.textContent = device.name || deleteTargetId.slice(0, 12);
     setInlineError(deleteError, "");
@@ -318,9 +349,7 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
   });
   deleteCancel?.addEventListener("click", closeDelete);
   deleteClose?.addEventListener("click", closeDelete);
-  deleteBackdrop?.addEventListener("click", (event) => {
-    if (event.target === deleteBackdrop) closeDelete();
-  });
+  bindBackdropClose(deleteBackdrop, closeDelete);
   deleteForm?.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (deleteBusy) return;
@@ -422,6 +451,7 @@ export function wireDeviceManagementEvents({ state, showToast, selectedHost }) {
 
     renameBusy = false;
     renameTargetId = "";
+    renameTrigger = null;
     if (renameBackdrop) renameBackdrop.hidden = true;
     if (renameInput) renameInput.value = "";
     setInlineError(renameError, "");

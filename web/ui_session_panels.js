@@ -309,6 +309,7 @@ export function wireSessionEvents({
   };
   const toggleHud = () => {
     state.hudVisible = !state.hudVisible;
+    state.settings = saveServerSettings({ hudVisible: state.hudVisible });
     $("perf-hud").hidden = !state.hudVisible;
     syncControlCenterVisuals(state);
   };
@@ -412,7 +413,7 @@ export function wireSessionEvents({
     state.viewOnly = !state.viewOnly;
     syncMutationControls(state);
     renderAppsV2List(state, closePopovers, showToast);
-    if (state.viewOnly) state.input?.releaseAllModifiers();
+    state.input?.setCanControl?.(!state.viewOnly);
   };
   $("menu-mobile-fit").onclick = () => {
     if (!guardMutate("当前为仅观看模式，禁止调整远端窗口") || !state.transport?.wasm) return;
@@ -487,9 +488,16 @@ export function wireSessionEvents({
   document.addEventListener(
     "keydown",
     (e) => {
+      const connectingOpen = !$("connecting-card").hidden;
       const drawerOpen = !$("file-drawer").hidden;
       const netOpen = !$("popover-network").hidden;
       const ctrlOpen = !$("popover-control").hidden;
+      if (e.key === "Escape" && connectingOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeSession(true);
+        return;
+      }
       if (e.key === "Escape" && (drawerOpen || netOpen || ctrlOpen)) {
         e.preventDefault();
         e.stopPropagation();

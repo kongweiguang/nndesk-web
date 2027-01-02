@@ -49,6 +49,7 @@ export function loadServerSettings() {
     macWheelPercent: 75,
     swapCtrlCmd: true,
     textMode: false,
+    hudVisible: false,
   };
   try {
     const raw = localStorage.getItem(SERVER_CFG_KEY);

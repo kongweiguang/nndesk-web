@@ -354,21 +354,30 @@ export class NnDeskHybridTransport {
 
   /**
    * 发送已编码的 Plane 0 控制帧：P2P 就绪优先走 `nndesk-ctrl`，否则走 `iroh` Plane 0。
+   * 返回布尔值并在底层拒收/拥塞时告警上报，不再静默吞错。
    */
   sendControlBytes(framedBytes) {
-    if (this.closed || !framedBytes) return;
-    if (this.webrtc?.trySendControl(framedBytes)) return;
+    if (this.closed || !framedBytes) return false;
+    if (this.webrtc?.trySendControl(framedBytes)) return true;
     if (this.iroh) {
-      try { this.iroh.send_control_bytes(framedBytes); } catch {}
+      try {
+        this.iroh.send_control_bytes(framedBytes);
+        return true;
+      } catch (err) {
+        console.warn("[nnDesk] Plane 0 控制帧发送失败：", err);
+        this.callbacks.onControlSendError?.(err);
+        return false;
+      }
     }
+    return false;
   }
 
   /**
    * 发送结构化 `ControlMessage` 对象（经 WASM `postcard` 编码）。
    */
   sendControlMsg(msgObj) {
-    if (!this.wasm || this.closed) return;
-    this.sendControlBytes(this.wasm.wasm_encode_control_msg(msgObj));
+    if (!this.wasm || this.closed) return false;
+    return this.sendControlBytes(this.wasm.wasm_encode_control_msg(msgObj));
   }
 
   /**

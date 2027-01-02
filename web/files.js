@@ -10,6 +10,57 @@ import { raceWithAbort } from "./webrtc_bulk.js";
 const BULK_KIND_FILE_TRANSFER = 1;
 const BULK_KIND_FILE_BROWSER = 4;
 export const STREAM_CHUNK_BYTES = 64 * 1024;
+export const MAX_CONCURRENT_TRANSFERS = 4;
+const BROWSE_TIMEOUT_MS = 10_000;
+
+/**
+ * 轻量异步信号量：限制并发上传/下载数（默认 4），防止批量拖入几十个大文件同时打开过多流与缓冲。
+ */
+export class AsyncSemaphore {
+  constructor(limit = MAX_CONCURRENT_TRANSFERS) {
+    this.limit = Math.max(1, Number(limit) || 1);
+    this.active = 0;
+    this.waiters = [];
+  }
+
+  /** 获取一个并发槽位；等待期间若 `signal` 触发中止立即移出队列并抛 `AbortError`。 */
+  acquire(signal = null) {
+    if (signal?.aborted) {
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      return Promise.reject(err);
+    }
+    if (this.active < this.limit) {
+      this.active += 1;
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      const entry = {
+        resolve: () => {
+          signal?.removeEventListener("abort", onAbort);
+          this.active += 1;
+          resolve();
+        },
+      };
+      const onAbort = () => {
+        const idx = this.waiters.indexOf(entry);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        const err = new Error("Aborted");
+        err.name = "AbortError";
+        reject(err);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.waiters.push(entry);
+    });
+  }
+
+  /** 归还槽位并按 FIFO 唤醒下一个等待任务。 */
+  release() {
+    this.active = Math.max(0, this.active - 1);
+    const next = this.waiters.shift();
+    if (next) next.resolve();
+  }
+}
 
 /**
  * 生成 RFC 4122 UUIDv4；兼容局域网非 HTTPS 安全上下文（无 `crypto.randomUUID` 时回退 `getRandomValues`）。
@@ -106,11 +157,12 @@ export function formatSpeed(bytesPerSec) {
  * 真流式文件传输管理器：协调上传/下载任务状态、取消信号与远端目录浏览。
  */
 export class StreamingFileManager {
-  constructor(getTransport, onUpdate, canMutate = () => true) {
+  constructor(getTransport, onUpdate, canMutate = () => true, maxConcurrent = MAX_CONCURRENT_TRANSFERS) {
     this.getTransport = getTransport;
     this.onUpdate = onUpdate;
     this.canMutate = canMutate;
     this.tasks = new Map();
+    this.semaphore = new AsyncSemaphore(maxConcurrent);
   }
 
   /**
@@ -147,7 +199,7 @@ export class StreamingFileManager {
    */
   abortAll() {
     for (const task of this.tasks.values()) {
-      if (["handshaking", "in_progress", "verifying"].includes(task.state)) {
+      if (["queued", "handshaking", "in_progress", "verifying"].includes(task.state)) {
         task.abortController?.abort();
       }
     }
@@ -181,19 +233,28 @@ export class StreamingFileManager {
       totalBytes: file.size || 0,
       transferredBytes: 0,
       speedBps: 0,
-      state: "handshaking",
-      detail: "正在协商传输...",
+      state: "queued",
+      detail: "等待传输槽位...",
       abortController,
+      retry: () => this.uploadFile(file, remotePath),
     };
     this.tasks.set(transferId, task);
     this.emit();
 
+    let slotHeld = false;
     let stream = null;
     let hasher = null;
-    const t0 = performance.now();
+    let t0 = performance.now();
     let lastEmitAt = t0;
 
     try {
+      await this.semaphore.acquire(signal);
+      slotHeld = true;
+      task.state = "handshaking";
+      task.detail = "正在协商传输...";
+      this.emit();
+      t0 = performance.now();
+      lastEmitAt = t0;
       stream = await transport.openBulkStream(BULK_KIND_FILE_TRANSFER);
       hasher = new wasm.WasmBlake3Hasher();
       const offerBytes = wasm.wasm_encode_file_offer(
@@ -326,6 +387,7 @@ export class StreamingFileManager {
     } finally {
       hasher?.free?.();
       await stream?.finish().catch(() => {});
+      if (slotHeld) this.semaphore.release();
     }
   }
 
@@ -360,20 +422,29 @@ export class StreamingFileManager {
       totalBytes: 0,
       transferredBytes: 0,
       speedBps: 0,
-      state: "handshaking",
-      detail: writable ? "已就绪直写磁盘..." : "正在请求远端文件...",
+      state: "queued",
+      detail: "等待传输槽位...",
       abortController,
+      retry: () => this.downloadFile(remotePath, suggestedName),
     };
     this.tasks.set(transferId, task);
     this.emit();
 
+    let slotHeld = false;
     let stream = null;
     let hasher = null;
     const fallbackBlobs = writable ? null : [];
-    const t0 = performance.now();
+    let t0 = performance.now();
     let lastEmitAt = t0;
 
     try {
+      await this.semaphore.acquire(signal);
+      slotHeld = true;
+      task.state = "handshaking";
+      task.detail = writable ? "已就绪直写磁盘..." : "正在请求远端文件...";
+      this.emit();
+      t0 = performance.now();
+      lastEmitAt = t0;
       stream = await transport.openBulkStream(BULK_KIND_FILE_TRANSFER);
       hasher = new wasm.WasmBlake3Hasher();
       await stream.sendFrameBytes(
@@ -474,27 +545,43 @@ export class StreamingFileManager {
     } finally {
       hasher?.free?.();
       await stream?.finish().catch(() => {});
+      if (slotHeld) this.semaphore.release();
     }
   }
 
   /**
-   * 查询远端盘符根目录或指定目录列表（Plane 3 `FileBrowserFrame`）。
+   * 查询远端盘符根目录或指定目录列表（Plane 3 `FileBrowserFrame`，带超时与取消信号保护）。
    */
-  async browseRemote(path = "") {
+  async browseRemote(path = "", { signal = null, timeoutMs = BROWSE_TIMEOUT_MS } = {}) {
     const transport = this.getTransport();
     if (!transport || !transport.wasm) throw new Error("会话尚未连接");
     const wasm = transport.wasm;
-    const stream = await transport.openBulkStream(BULK_KIND_FILE_BROWSER);
+    const ac = new AbortController();
+    const onOuterAbort = () => ac.abort();
+    if (signal) {
+      if (signal.aborted) ac.abort();
+      else signal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    let stream = null;
     try {
+      stream = await raceWithAbort(transport.openBulkStream(BULK_KIND_FILE_BROWSER), ac.signal);
       const action = path ? "list_dir" : "list_roots";
-      await stream.sendFrameBytes(wasm.wasm_encode_file_browser(action, path, ""));
-      const resp = await stream.recvFrameObj();
+      await stream.sendFrameBytes(wasm.wasm_encode_file_browser(action, path, ""), ac.signal);
+      const resp = await stream.recvFrameObj(ac.signal);
       const listing = resp?.FileBrowser?.DirListing;
       if (!listing) throw new Error("远端目录浏览无有效返回");
       if (listing.error) throw new Error(listing.error);
       return listing;
+    } catch (err) {
+      if (err?.name === "AbortError" || ac.signal.aborted) {
+        throw new Error(signal?.aborted ? "目录加载已取消" : "远端目录加载超时，请重试");
+      }
+      throw err;
     } finally {
-      await stream.finish().catch(() => {});
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onOuterAbort);
+      await stream?.finish().catch(() => {});
     }
   }
 }
