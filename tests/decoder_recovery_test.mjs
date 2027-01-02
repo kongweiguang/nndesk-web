@@ -179,5 +179,12 @@ test("非关键帧序号断层立即冻结并请求 IDR，伪造 keyframe flag �
   f.decoder.decodePacket({ frameSeq: 9, timestampUs: 9_000, codec: 1, flags: 0, payload: pFrame });
   assert.equal(f.decoder.lastAcceptedSeq, 10n);
   assert.equal(f.decoder.snapshotStats().receivedFps, 1);
+  // 负数序号不得进入解码器，且 waitingForKey 时伪造 flags=1 的 P 帧不得解除等待态。
+  f.push(-1);
+  assert.equal(f.decoder.lastAcceptedSeq, 10n);
+  assert.equal(f.decoder.waitingForKey, true);
+  f.decoder.decodePacket({ frameSeq: 11, timestampUs: 11_000, codec: 1, flags: 1, payload: pFrame });
+  assert.equal(f.decoder.lastAcceptedSeq, 10n);
+  assert.equal(f.decoder.waitingForKey, true);
   f.decoder.close();
 });

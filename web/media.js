@@ -15,7 +15,6 @@ export { buildAvcConfig, buildHevcConfig, packLengthPrefixedNalus, splitAnnexBNa
 
 const WIRE_CODEC_H264 = 1;
 const WIRE_CODEC_HEVC = 2;
-const FRAME_FLAG_KEYFRAME = 0x01;
 
 /**
  * 探测浏览器是否支持硬件加速 HEVC WebCodecs 解码。
@@ -173,14 +172,15 @@ export class DisplayVideoDecoder {
    */
   decodePacket(packet, replayingCandidate = false) {
     if (!packet) return;
-    const { frameSeq, codec, flags, timestampUs, payload } = packet;
+    const { frameSeq, codec, timestampUs, payload } = packet;
     if (this.closed || !payload || payload.length === 0) return;
 
     const now = performance.now();
-    // 保留没有序号的旧调用，已有的 u64 序号始终用 BigInt 比较，避免越过 2^53 后发生碰撞。
+    // 保留没有序号的旧调用，已有的 u64 序号始终用 BigInt 比较并拒绝负数，避免越过 2^53 后碰撞。
     let seq = null;
     if (frameSeq != null && frameSeq !== "") {
       try { seq = BigInt(frameSeq); } catch { return; }
+      if (seq < 0n) return;
     }
 
     const nalus = splitAnnexBNalus(payload);
@@ -191,7 +191,8 @@ export class DisplayVideoDecoder {
     let vps = null;
     let sps = null;
     let pps = null;
-    let hasIdr = (flags & FRAME_FLAG_KEYFRAME) !== 0;
+    // 仅以实际比特流中的 IDR/IRAP NAL 判定关键帧，杜绝伪造 flags=1 的 P 帧欺骗解码器清空 waitingForKey。
+    let hasIdr = false;
     let hasIdrNal = false;
     const slices = [];
 

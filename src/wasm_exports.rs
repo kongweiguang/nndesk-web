@@ -21,6 +21,7 @@ use crate::keymap_hid::{build_key_event, parse_device_os};
 use crate::session::{
     IDENTITY_KEY_STORAGE, clear_browser_secret_hex, load_or_create_browser_secret_hex,
 };
+use crate::stream_guard::try_js_u53_checked;
 use crate::ticket::{
     WebShareTicket, generate_secret_key_hex, parse_assist_share_input,
     public_endpoint_id_from_secret,
@@ -34,6 +35,11 @@ pub fn wasm_init() {
 
 fn js_err(msg: impl Into<String>) -> JsValue {
     JsValue::from_str(&msg.into())
+}
+
+/// 将 JS 数值安全校验并转换为 `u64`（拒绝 `NaN`/无穷大/负数/小数/`> 2^53 - 1`，供 WASM 导出共用）。
+pub(crate) fn try_js_u53(val: f64, name: &str) -> Result<u64, JsValue> {
+    try_js_u53_checked(val, name).map_err(js_err)
 }
 
 /// 加载或创建并持久化在 `localStorage` 的浏览器 Ed25519 身份，返回 `{ secret_key_hex, endpoint_id }`。
@@ -216,8 +222,10 @@ pub fn wasm_encode_pong(
     client_ts_us: f64,
     host_rx_us: f64,
 ) -> Result<Uint8Array, JsValue> {
-    let bytes =
-        encode_pong_frame(seq as u64, client_ts_us as u64, host_rx_us as u64).map_err(js_err)?;
+    let seq = try_js_u53(seq, "seq")?;
+    let client_ts_us = try_js_u53(client_ts_us, "client_ts_us")?;
+    let host_rx_us = try_js_u53(host_rx_us, "host_rx_us")?;
+    let bytes = encode_pong_frame(seq, client_ts_us, host_rx_us).map_err(js_err)?;
     Ok(Uint8Array::from(bytes.as_slice()))
 }
 
@@ -243,7 +251,9 @@ pub fn wasm_encode_mouse_relative_dg(seq: u32, dx: i16, dy: i16) -> Result<Uint8
 /// 热路径编码：RTT 探测 Plane 1 Datagram。
 #[wasm_bindgen]
 pub fn wasm_encode_telemetry_ping_dg(seq: f64, client_ts_us: f64) -> Result<Uint8Array, JsValue> {
-    let bytes = encode_telemetry_ping_datagram(seq as u64, client_ts_us as u64).map_err(js_err)?;
+    let seq = try_js_u53(seq, "seq")?;
+    let client_ts_us = try_js_u53(client_ts_us, "client_ts_us")?;
+    let bytes = encode_telemetry_ping_datagram(seq, client_ts_us).map_err(js_err)?;
     Ok(Uint8Array::from(bytes.as_slice()))
 }
 
@@ -330,13 +340,10 @@ pub fn wasm_encode_diag_probe_request(
     uplink_bytes: usize,
     echo_bytes: u32,
 ) -> Result<Uint8Array, JsValue> {
-    let bytes = encode_diag_probe_request(
-        probe_id as u64,
-        client_send_us as u64,
-        uplink_bytes,
-        echo_bytes,
-    )
-    .map_err(js_err)?;
+    let probe_id = try_js_u53(probe_id, "probe_id")?;
+    let client_send_us = try_js_u53(client_send_us, "client_send_us")?;
+    let bytes = encode_diag_probe_request(probe_id, client_send_us, uplink_bytes, echo_bytes)
+        .map_err(js_err)?;
     Ok(Uint8Array::from(bytes.as_slice()))
 }
 

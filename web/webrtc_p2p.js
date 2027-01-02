@@ -374,6 +374,19 @@ export class WebRtcP2pUpgrade {
         return;
       }
       const h = this.wasm.wasm_parse_video_header(res.payload);
+      const headerLen = Number(h.header_len);
+      const payloadLen = Number(h.payload_len);
+      if (
+        !Number.isFinite(headerLen) ||
+        !Number.isFinite(payloadLen) ||
+        headerLen < 0 ||
+        payloadLen < 0 ||
+        res.payload.byteLength < headerLen + payloadLen
+      ) {
+        this.pFrameLockedDisplays.add(h.display_id);
+        this.requestIdr(h.display_id, 1);
+        return;
+      }
       const isKey = (h.flags & FRAME_FLAG_KEYFRAME) !== 0;
       if (isKey) {
         // 新关键帧到达会正常淘汰旧残缺 P 帧，直接解锁该屏绝不误发 IDR
@@ -383,7 +396,7 @@ export class WebRtcP2pUpgrade {
         this.requestIdr(h.display_id, 1);
         return;
       }
-      const body = res.payload.subarray(h.header_len, h.header_len + h.payload_len);
+      const body = res.payload.subarray(headerLen, headerLen + payloadLen);
       this.onVideo?.({
         frameSeq: h.frame_seq,
         timestampUs: h.capture_timestamp_us,

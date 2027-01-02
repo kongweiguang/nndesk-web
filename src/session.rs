@@ -5,8 +5,6 @@
 //!
 //! @author kongweiguang
 
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -15,10 +13,10 @@ use iroh::endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, Va
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr,
 };
-use js_sys::{Array, Function, Uint8Array};
+use js_sys::{Function, Uint8Array};
 use nndesk_protocol::{
     BulkChannelKind, DatagramPacket, MAX_BULK_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, PROTOCOL_ALPN,
-    VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader, try_decode_control_frame_tolerant,
+    try_decode_control_frame_tolerant,
 };
 use tokio::sync::{Mutex, mpsc};
 use wasm_bindgen::prelude::*;
@@ -29,8 +27,9 @@ use crate::quic_crypto;
 use crate::session_auth::WebConnectConfig;
 use crate::session_dial::{DialAbort, dial_and_handshake};
 use crate::session_handshake::read_length_prefixed_frame;
+use crate::session_video::spawn_video_pump;
+use crate::stream_guard::{AsyncChunkReader, CONTROL_CHANNEL_CAPACITY};
 use crate::ticket::{generate_secret_key_hex, secret_key_from_hex};
-use crate::video_epoch_gate::{VideoEpochGate, VideoStreamPrefixOutcome};
 
 /// 浏览器本地持久化 Ed25519 私钥的 `localStorage` 键名（供 WASM 导出清理函数与加载共享）。
 pub const IDENTITY_KEY_STORAGE: &str = "nndesk_web_ed25519_sk_v1";
@@ -143,12 +142,25 @@ struct SessionCallbacks {
     on_status: Function,
 }
 
+/// 将 `iroh::endpoint::RecvStream` 适配为跨平台有界分块读取器，避免按未校验帧头预分配大内存。
+pub(crate) struct IrohChunkReader<'a>(pub(crate) &'a mut RecvStream);
+
+impl AsyncChunkReader for IrohChunkReader<'_> {
+    /// 读取下一段 QUIC 子流数据；返回 `Ok(None)` 表示对端已发送 FIN。
+    async fn read_chunk(&mut self, buf: &mut [u8]) -> Result<Option<usize>, String> {
+        self.0
+            .read(buf)
+            .await
+            .map_err(|err| format!("读取 QUIC 流失败：{err}"))
+    }
+}
+
 /// 浏览器 `iroh` QUIC 四平面主会话句柄。
 #[wasm_bindgen]
 pub struct NnDeskIrohSession {
     endpoint: Option<Endpoint>,
     conn: Option<Connection>,
-    ctrl_tx: mpsc::UnboundedSender<Vec<u8>>,
+    ctrl_tx: Option<mpsc::Sender<Vec<u8>>>,
     bootstrap_json: String,
     local_endpoint_id: String,
 }
@@ -253,7 +265,7 @@ impl NnDeskIrohSession {
         drop(abort);
 
         let bootstrap_json = serde_json::to_string(&bootstrap).unwrap_or_else(|_| "{}".to_owned());
-        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (ctrl_tx, ctrl_rx) = mpsc::channel::<Vec<u8>>(CONTROL_CHANNEL_CAPACITY);
         spawn_background_pumps(
             conn.clone(),
             ctrl_send,
@@ -276,7 +288,7 @@ impl NnDeskIrohSession {
         Ok(NnDeskIrohSession {
             endpoint: Some(endpoint),
             conn: Some(conn),
-            ctrl_tx,
+            ctrl_tx: Some(ctrl_tx),
             bootstrap_json,
             local_endpoint_id,
         })
@@ -293,10 +305,19 @@ impl NnDeskIrohSession {
     }
 
     /// 发送一条已编码的 Plane 0 控制帧（4B 长度前缀 + postcard 字节）。
+    ///
+    /// 约束：使用有界通道与 `try_send`，避免网络拥塞或会话关闭后无限堆积内存（B10）。
     pub fn send_control_bytes(&self, framed: &[u8]) -> Result<(), JsValue> {
-        self.ctrl_tx
-            .send(framed.to_vec())
-            .map_err(|_| js_err("Plane 0 控制通道已关闭"))
+        let Some(tx) = &self.ctrl_tx else {
+            return Err(js_err("Plane 0 控制通道已关闭"));
+        };
+        match tx.try_send(framed.to_vec()) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                Err(js_err("Plane 0 控制通道已满，请稍后重试"))
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(js_err("Plane 0 控制通道已关闭")),
+        }
     }
 
     /// 发送一条已编码的 Plane 1 QUIC Datagram（鼠标移动 / RTT 探测）。
@@ -327,8 +348,9 @@ impl NnDeskIrohSession {
         })
     }
 
-    /// 关闭当前 QUIC 会话与底层端点，释放全部后台协程与中继连接。
+    /// 关闭当前 QUIC 会话与底层端点，立即作废控制发送通道并释放全部后台协程。
     pub fn close(&mut self) {
+        self.ctrl_tx.take();
         if let Some(conn) = self.conn.take() {
             conn.close(VarInt::from_u32(0), b"nndesk web closed");
         }
@@ -341,11 +363,18 @@ impl NnDeskIrohSession {
 }
 
 /// 启动 Plane 0 控制收发、Plane 1 Datagram 接收与 Plane 2 视频 GoP Uni-Stream 接收四个后台任务。
+///
+/// 约束（B03 / B10）：
+/// - Plane 0 控制发送端使用有界通道 `CONTROL_CHANNEL_CAPACITY`；
+/// - Plane 2 `accept_uni` 使用 `Semaphore(MAX_CONCURRENT_VIDEO_RECEIVERS)` 限制并发流数（超限立刻 `stop`
+///   而不阻塞接收循环），防止恶意/异常对端同时开启上百条流耗尽 32 位 WASM 内存；
+/// - 接收流首块前即捕获 `initial_gen`，防止旧代次无前导流在等待首块期间被错误打上新代次标签；
+/// - 载荷读取封顶初始容量 `64 KiB` 并按实际到达字节流式扩容，且每块读取前复查代次早停。
 fn spawn_background_pumps(
     conn: Connection,
     mut ctrl_send: SendStream,
     mut ctrl_recv: RecvStream,
-    mut ctrl_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut ctrl_rx: mpsc::Receiver<Vec<u8>>,
     callbacks: SessionCallbacks,
 ) {
     let SessionCallbacks {
@@ -395,60 +424,5 @@ fn spawn_background_pumps(
         }
     });
 
-    let on_vid_cb = Arc::new(on_video);
-    let epoch_gate = Rc::new(RefCell::new(VideoEpochGate::new()));
-    spawn_local(async move {
-        while let Ok(mut stream) = conn.accept_uni().await {
-            let vid_cb = Arc::clone(&on_vid_cb);
-            let gate = Rc::clone(&epoch_gate);
-            spawn_local(async move {
-                let mut hdr_buf = [0u8; VIDEO_FRAME_HEADER_SIZE];
-                if stream.read_exact(&mut hdr_buf).await.is_err() {
-                    return;
-                }
-                let mut stream_gen = gate.borrow().current();
-                let mut have_header = match gate.borrow_mut().on_stream_first_block(&hdr_buf) {
-                    VideoStreamPrefixOutcome::AcceptedEpoch(next_gen) => {
-                        stream_gen = next_gen;
-                        false
-                    }
-                    VideoStreamPrefixOutcome::DropStaleEpoch => return,
-                    VideoStreamPrefixOutcome::NotEpochPrefix => true,
-                };
-                loop {
-                    if !gate.borrow().is_current(stream_gen) {
-                        break;
-                    }
-                    if !have_header && stream.read_exact(&mut hdr_buf).await.is_err() {
-                        break;
-                    }
-                    have_header = false;
-                    let Ok(header) = VideoFrameHeader::decode(&hdr_buf) else {
-                        break;
-                    };
-                    // 读取载荷前后双检路由代际，既省去旧流内存分配也避免慢尾帧覆盖新路径画面。
-                    if !gate.borrow().is_current(stream_gen) {
-                        break;
-                    }
-                    let mut payload = vec![0u8; header.payload_len as usize];
-                    if header.payload_len > 0 && stream.read_exact(&mut payload).await.is_err() {
-                        break;
-                    }
-                    if !gate.borrow().is_current(stream_gen) {
-                        break;
-                    }
-                    let args = Array::new();
-                    // 帧序号和采集时间戳跨 JS 时保持十进制字符串，避免 u64 精度丢失。
-                    args.push(&JsValue::from_str(&header.frame_seq.to_string()));
-                    args.push(&JsValue::from_str(&header.capture_timestamp_us.to_string()));
-                    args.push(&JsValue::from(header.display_id));
-                    args.push(&JsValue::from(header.codec));
-                    args.push(&JsValue::from(header.flags));
-                    args.push(&JsValue::from(header.encode_time_us));
-                    args.push(&Uint8Array::from(payload.as_slice()).into());
-                    let _ = vid_cb.apply(&JsValue::NULL, &args);
-                }
-            });
-        }
-    });
+    spawn_video_pump(conn, on_video);
 }

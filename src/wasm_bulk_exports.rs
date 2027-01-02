@@ -7,17 +7,16 @@
 
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use nndesk_domain::TransferId;
-use nndesk_protocol::{
-    BulkChannelKind, BulkFrame, FileBrowserFrame, FileTransferFrame, decode_bulk_frame,
-};
+use nndesk_protocol::{BulkFrame, FileBrowserFrame, FileTransferFrame, decode_bulk_frame};
 use wasm_bindgen::prelude::*;
 
 use crate::codec::{
     StreamingBlake3, WebDcReassembler, decode_webrtc_bulk_mux, encode_file_browser_bulk_frame,
     encode_file_chunk_bulk_frame, encode_file_complete_bulk_frame, encode_file_offer_bulk_frame,
-    encode_file_transfer_ctrl_frame, encode_webrtc_bulk_mux, parse_transfer_id, split_dc_chunks,
+    encode_file_transfer_ctrl_frame, parse_transfer_id, split_dc_chunks, wrap_webrtc_bulk_framed,
 };
 use crate::path_sanitize::sanitize_resolved_path;
+use crate::wasm_exports::try_js_u53;
 
 fn js_err(msg: impl Into<String>) -> JsValue {
     JsValue::from_str(&msg.into())
@@ -128,11 +127,12 @@ pub fn wasm_encode_file_offer(
     chunk_size: u32,
     blake3_hex: &str,
 ) -> Result<Uint8Array, JsValue> {
+    let total_bytes = try_js_u53(total_bytes, "total_bytes")?;
     let bytes = encode_file_offer_bulk_frame(
         transfer_id,
         file_name,
         remote_path,
-        total_bytes as u64,
+        total_bytes,
         chunk_size,
         blake3_hex,
     )
@@ -140,14 +140,15 @@ pub fn wasm_encode_file_offer(
     Ok(Uint8Array::from(bytes.as_slice()))
 }
 
-/// 编码 Plane 3 单个 `64 KiB` 文件 `Chunk` 帧（零 JSON/Base64 拷贝膨胀）。
+/// 编码 Plane 3 单个 `64 KiB` 文件 `Chunk` 帧（零 JSON/Base64 拷贝膨胀，校验 `offset` 与载荷上限）。
 #[wasm_bindgen]
 pub fn wasm_encode_file_chunk(
     transfer_id: &str,
     offset: f64,
     data: &[u8],
 ) -> Result<Uint8Array, JsValue> {
-    let bytes = encode_file_chunk_bulk_frame(transfer_id, offset as u64, data).map_err(js_err)?;
+    let offset = try_js_u53(offset, "offset")?;
+    let bytes = encode_file_chunk_bulk_frame(transfer_id, offset, data).map_err(js_err)?;
     Ok(Uint8Array::from(bytes.as_slice()))
 }
 
@@ -173,11 +174,11 @@ pub fn wasm_encode_file_ctrl(
     let frame = match action {
         "accept" => FileTransferFrame::Accept {
             transfer_id: id,
-            resume_offset: offset_or_zero as u64,
+            resume_offset: try_js_u53(offset_or_zero, "resume_offset")?,
         },
         "ack" => FileTransferFrame::Ack {
             transfer_id: id,
-            next_offset: offset_or_zero as u64,
+            next_offset: try_js_u53(offset_or_zero, "next_offset")?,
         },
         "reject" => FileTransferFrame::Reject {
             transfer_id: id,
@@ -190,7 +191,7 @@ pub fn wasm_encode_file_ctrl(
         "download_request" => FileTransferFrame::DownloadRequest {
             transfer_id: id,
             remote_path: text_arg,
-            resume_offset: offset_or_zero as u64,
+            resume_offset: try_js_u53(offset_or_zero, "resume_offset")?,
         },
         other => return Err(js_err(format!("未知文件控制动作：{other}"))),
     };
@@ -232,9 +233,7 @@ pub fn wasm_wrap_webrtc_bulk(
     stream_id: u32,
     framed_bulk: &[u8],
 ) -> Result<Uint8Array, JsValue> {
-    let kind = BulkChannelKind::from_byte(channel_kind).map_err(|e| js_err(e.to_string()))?;
-    let frame = decode_bulk_frame(framed_bulk).map_err(|e| js_err(e.to_string()))?;
-    let muxed = encode_webrtc_bulk_mux(kind, stream_id, &frame).map_err(js_err)?;
+    let muxed = wrap_webrtc_bulk_framed(channel_kind, stream_id, framed_bulk).map_err(js_err)?;
     Ok(Uint8Array::from(muxed.as_slice()))
 }
 

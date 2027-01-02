@@ -16,9 +16,11 @@ use nndesk_protocol::{
 };
 
 use crate::control_projection::cursor_negotiation_for_peer;
+use crate::session::IrohChunkReader;
 use crate::session_auth::{
     SessionBootstrapSummary, WebAuthRetryState, negotiation_rejection, takeover_conflict_payload,
 };
+use crate::stream_guard::{MAX_NEGOTIATION_MESSAGES, read_bounded_length_prefixed_frame};
 
 /// 握手失败及是否允许调用方在全新 QUIC 连接上执行唯一的无人值守回退或弹出接管确认。
 #[derive(Debug)]
@@ -56,31 +58,15 @@ impl From<String> for HandshakeError {
     }
 }
 
-/// 从 QUIC 接收流精确读取一条 4 字节大端长度前缀帧（返回包含 4B 前缀的完整帧字节）。
+/// 从 QUIC 接收流有界流式读取一条 4 字节大端长度前缀帧（返回包含 4B 前缀的完整帧字节）。
 ///
-/// 约束：超出 `max_payload` 立刻报错拦截，防止畸形长度字段引发浏览器内存分配溢出。
+/// 约束：超出 `max_payload` 立刻报错拦截，初始缓冲封顶 `64 KiB` 按实际到达字节扩容（B03）。
 pub(crate) async fn read_length_prefixed_frame(
     recv: &mut RecvStream,
     max_payload: usize,
 ) -> Result<Option<Vec<u8>>, String> {
-    let mut len_buf = [0u8; 4];
-    match recv.read_exact(&mut len_buf).await {
-        Ok(()) => {}
-        Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(err) => return Err(format!("读取帧长度前缀失败：{err}")),
-    }
-    let payload_len = u32::from_be_bytes(len_buf) as usize;
-    if payload_len > max_payload {
-        return Err(format!("入站帧长度超上限：{payload_len} > {max_payload}"));
-    }
-    let mut framed = vec![0u8; 4 + payload_len];
-    framed[..4].copy_from_slice(&len_buf);
-    if payload_len > 0 {
-        recv.read_exact(&mut framed[4..])
-            .await
-            .map_err(|err| format!("读取帧载荷失败：{err}"))?;
-    }
-    Ok(Some(framed))
+    let mut reader = IrohChunkReader(recv);
+    read_bounded_length_prefixed_frame(&mut reader, max_payload).await
 }
 
 /// 在握手阶段读取下一条可识别控制帧，自动跳过新版对端末尾追加的未知变体。
@@ -202,7 +188,14 @@ pub(crate) async fn perform_handshake(
     let mut remote_capabilities = None;
     let mut peer_ext = None;
 
+    let mut negotiated_seen = 0usize;
     let negotiated = loop {
+        negotiated_seen += 1;
+        if negotiated_seen > MAX_NEGOTIATION_MESSAGES {
+            return Err(HandshakeError::new(
+                "对端握手协商消息过多，已中止连接".to_owned(),
+            ));
+        }
         let message = read_handshake_control(ctrl_recv).await?;
         if let ControlMessage::SessionTakeoverConflict(conflict) = message {
             return Err(HandshakeError::takeover_conflict(conflict));

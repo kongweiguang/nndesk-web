@@ -9,20 +9,21 @@
 //!
 //! @author kongweiguang
 
-use nndesk_domain::{
-    AiPromptRole, LinkDiagReport, LinkDiagnosis, LocalEnvDiagnosis, PeerNetEnvSnapshot,
-    ProxyRuleFlavor, TransferId, build_ai_troubleshoot_prompt, build_local_ai_troubleshoot_prompt,
-    build_proxy_direct_rules, diagnose_link, diagnose_local_env,
-};
+use nndesk_domain::TransferId;
 use nndesk_protocol::{
     BulkChannelKind, BulkFrame, ControlMessage, DatagramPacket, FileBrowserFrame,
-    FileTransferFrame, KeyState, MouseButton, NormalizedCoord, ReliableInputEvent,
-    VideoFrameHeader, WebRtcChannelKind, WebRtcReassembler, decode_bulk_frame, encode_bulk_frame,
-    encode_control_frame, split_webrtc_message, try_decode_control_frame_tolerant,
-    xorshift64_payload,
+    FileTransferFrame, KeyState, MAX_BULK_FRAME_BYTES, MouseButton, NormalizedCoord,
+    ReliableInputEvent, VideoFrameHeader, WebRtcChannelKind, WebRtcReassembler, decode_bulk_frame,
+    encode_bulk_frame, encode_control_frame, split_webrtc_message,
+    try_decode_control_frame_tolerant, xorshift64_payload,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+pub use crate::diagnosis::{
+    WebDiagnosisBundle, WebLocalDiagnosisBundle, default_browser_net_env, evaluate_web_diagnosis,
+    evaluate_web_local_diagnosis,
+};
 
 /// 跨 WASM 边界时将 u64 编码为十进制字符串，避免 JS Number 丢失 64 位身份。
 /// 反序列化同时接受字符串和数字，便于旧调用方及主机端测试平滑迁移。
@@ -204,7 +205,7 @@ pub fn encode_mouse_button_frame(
         2 => MouseButton::Right,
         3 => MouseButton::Back,
         4 => MouseButton::Forward,
-        _ => MouseButton::Left,
+        other => return Err(format!("未知鼠标按键码：{other}")),
     };
     let msg = ControlMessage::InputReliable(ReliableInputEvent::MouseButton {
         button,
@@ -288,6 +289,41 @@ pub fn encode_webrtc_bulk_mux(
     Ok(out)
 }
 
+/// 直接为已编码的 `BulkFrame` 附加 5B WebRTC `nndesk-bulk` 复用前缀，避免对 64 KiB 分块重复反序列化再编码。
+///
+/// 约束：仍严格校验 `channel_kind`、4B 长度前缀完整性及 `MAX_BULK_FRAME_BYTES` 上限，确保零越界或脏帧透传。
+pub fn wrap_webrtc_bulk_framed(
+    channel_kind: u8,
+    stream_id: u32,
+    framed_bulk: &[u8],
+) -> Result<Vec<u8>, String> {
+    let kind = BulkChannelKind::from_byte(channel_kind).map_err(|err| err.to_string())?;
+    let Some(len_prefix) = framed_bulk.get(..4) else {
+        return Err("已编码 BulkFrame 不足 4 字节长度前缀".to_owned());
+    };
+    let payload_len =
+        u32::from_be_bytes([len_prefix[0], len_prefix[1], len_prefix[2], len_prefix[3]]) as usize;
+    if payload_len > MAX_BULK_FRAME_BYTES {
+        return Err(format!(
+            "BulkFrame 载荷超上限：{payload_len} > {MAX_BULK_FRAME_BYTES}"
+        ));
+    }
+    let expected_total = 4usize
+        .checked_add(payload_len)
+        .ok_or_else(|| "BulkFrame 长度计算溢出".to_owned())?;
+    if framed_bulk.len() != expected_total {
+        return Err(format!(
+            "BulkFrame 长度前缀与实际字节数不匹配：声明 {expected_total}，实际 {}",
+            framed_bulk.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(WEBRTC_BULK_MUX_HEADER_LEN + framed_bulk.len());
+    out.push(kind as u8);
+    out.extend_from_slice(&stream_id.to_be_bytes());
+    out.extend_from_slice(framed_bulk);
+    Ok(out)
+}
+
 /// 解码 WebRTC `nndesk-bulk` 多路复用载荷，返回 `(BulkChannelKind, stream_id, BulkFrame)`。
 pub fn decode_webrtc_bulk_mux(bytes: &[u8]) -> Result<(BulkChannelKind, u32, BulkFrame), String> {
     if bytes.len() < WEBRTC_BULK_MUX_HEADER_LEN {
@@ -301,11 +337,19 @@ pub fn decode_webrtc_bulk_mux(bytes: &[u8]) -> Result<(BulkChannelKind, u32, Bul
 }
 
 /// 便捷构造单个 64 KiB 文件上传分块 `BulkFrame::FileTransfer(FileTransferFrame::Chunk)` 线缆帧。
+///
+/// 约束：在克隆分块载荷前预先拦截超出 `MAX_BULK_FRAME_BYTES` 的输入，避免超大 JS `Uint8Array` 瞬间拷贝 OOM。
 pub fn encode_file_chunk_bulk_frame(
     transfer_id_str: &str,
     offset: u64,
     data: &[u8],
 ) -> Result<Vec<u8>, String> {
+    if data.len() > MAX_BULK_FRAME_BYTES {
+        return Err(format!(
+            "文件分块载荷超上限：{} > {MAX_BULK_FRAME_BYTES}",
+            data.len()
+        ));
+    }
     let id = parse_transfer_id(transfer_id_str)?;
     let frame = BulkFrame::FileTransfer(FileTransferFrame::Chunk {
         transfer_id: id,
@@ -378,105 +422,6 @@ pub fn parse_optional_blake3_hex(raw: &str) -> Result<[u8; 32], String> {
     bytes
         .try_into()
         .map_err(|_| "BLAKE3 摘要长度必须为 32 字节".to_owned())
-}
-
-/// 使用领域层 8 分支白话归因树评估链路诊断报告，并同步生成代理规则与双角色 AI 排障提示词。
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct WebDiagnosisBundle {
-    pub diagnosis: LinkDiagnosis,
-    pub clash_rules: String,
-    pub surge_rules: String,
-    pub sing_box_rules: String,
-    pub ai_prompt_agent: String,
-    pub ai_prompt_chat: String,
-}
-
-/// 基于 `LinkDiagReport` 与服务器/中继列表一次性生成完整白话诊断与排障包，供 Web 网络详情浮层展示。
-pub fn evaluate_web_diagnosis(report: &LinkDiagReport, endpoints: &[String]) -> WebDiagnosisBundle {
-    let diagnosis = diagnose_link(report);
-    let clash_rules = build_proxy_direct_rules(ProxyRuleFlavor::ClashMihomo, endpoints);
-    let surge_rules = build_proxy_direct_rules(ProxyRuleFlavor::Surge, endpoints);
-    let sing_box_rules = build_proxy_direct_rules(ProxyRuleFlavor::SingBox, endpoints);
-    let ai_prompt_agent = build_ai_troubleshoot_prompt(
-        AiPromptRole::Agent,
-        report,
-        &diagnosis,
-        endpoints,
-        "Web 浏览器",
-    );
-    let ai_prompt_chat = build_ai_troubleshoot_prompt(
-        AiPromptRole::Chat,
-        report,
-        &diagnosis,
-        endpoints,
-        "Web 浏览器",
-    );
-    WebDiagnosisBundle {
-        diagnosis,
-        clash_rules,
-        surge_rules,
-        sing_box_rules,
-        ai_prompt_agent,
-        ai_prompt_chat,
-    }
-}
-
-/// 浏览器单机网络预检包（未连接远端被控主机时使用领域层单机真值，零伪造对端结论）。
-#[derive(Clone, Debug, Serialize)]
-pub struct WebLocalDiagnosisBundle {
-    pub diagnosis: LocalEnvDiagnosis,
-    pub clash_rules: String,
-    pub surge_rules: String,
-    pub sing_box_rules: String,
-    pub ai_prompt_agent: String,
-    pub ai_prompt_chat: String,
-}
-
-/// 基于本机网络快照与探测态生成单机预检结论与单端 AI 排障提示词，严禁套用双端 `diagnose_link` 伪造对端故障。
-pub fn evaluate_web_local_diagnosis(
-    env: &PeerNetEnvSnapshot,
-    probed: bool,
-    endpoints: &[String],
-) -> WebLocalDiagnosisBundle {
-    let diagnosis = diagnose_local_env(env, probed);
-    let clash_rules = build_proxy_direct_rules(ProxyRuleFlavor::ClashMihomo, endpoints);
-    let surge_rules = build_proxy_direct_rules(ProxyRuleFlavor::Surge, endpoints);
-    let sing_box_rules = build_proxy_direct_rules(ProxyRuleFlavor::SingBox, endpoints);
-    let ai_prompt_agent = build_local_ai_troubleshoot_prompt(
-        AiPromptRole::Agent,
-        env,
-        &diagnosis,
-        endpoints,
-        "Web 浏览器",
-    );
-    let ai_prompt_chat = build_local_ai_troubleshoot_prompt(
-        AiPromptRole::Chat,
-        env,
-        &diagnosis,
-        endpoints,
-        "Web 浏览器",
-    );
-    WebLocalDiagnosisBundle {
-        diagnosis,
-        clash_rules,
-        surge_rules,
-        sing_box_rules,
-        ai_prompt_agent,
-        ai_prompt_chat,
-    }
-}
-
-/// 浏览器本地环境快照构造函数（浏览器沙箱不直接接触网卡/TUN，固定标注为 Web 环境）。
-pub fn default_browser_net_env() -> PeerNetEnvSnapshot {
-    PeerNetEnvSnapshot {
-        nat_kind: nndesk_domain::NatTopologyKind::Unknown,
-        has_global_ipv6: false,
-        tun_interface: None,
-        proxy_detected: false,
-        hw_encode: false,
-        capture_backend: "browser".to_owned(),
-        missing_permissions: Vec::new(),
-    }
 }
 
 /// 直接透传 `nndesk-protocol` 的 9 字节头 15 KiB WebRTC DataChannel 分片纯函数。

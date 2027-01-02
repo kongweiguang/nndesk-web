@@ -8,10 +8,13 @@
 
 pub mod codec;
 pub mod control_projection;
+mod diagnosis;
 pub mod keymap_hid;
 pub mod path_sanitize;
 pub mod quic_crypto;
+mod quic_crypto_hp;
 pub mod session_auth;
+pub mod stream_guard;
 pub mod ticket;
 pub mod video_epoch_gate;
 
@@ -21,6 +24,8 @@ pub mod session;
 mod session_dial;
 #[cfg(target_arch = "wasm32")]
 mod session_handshake;
+#[cfg(target_arch = "wasm32")]
+mod session_video;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_bulk_exports;
 #[cfg(target_arch = "wasm32")]
