@@ -1,6 +1,6 @@
 # @author kongweiguang
 #
-# nnDesk 零安装浏览器主控端 WASM 核心：仅以相对路径依赖 `nndesk-domain` 与 `nndesk-protocol`，
+# nnDesk 零安装浏览器主控端 WASM 核心：仅以相对路径依赖 `nndesk-proto`，
 # 绝不依赖 `nndesk-application` 或任何带 I/O / C 工具链的 crate，确保 Windows 本机无需 clang
 # 即可 `cargo build --target wasm32-unknown-unknown --release` 一键编译。
 
@@ -21,8 +21,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-nndesk-domain = { path = "../nndesk/crates/domain" }
-nndesk-protocol = { path = "../nndesk/crates/protocol" }
+nndesk-proto = { path = "../nndesk/crates/proto" }
 
 # 纯 Rust RFC 9001 QUIC 加密提供者（零 ring / aws-lc / C 依赖）
 aead = "0.6"
@@ -32,12 +31,9 @@ chacha20poly1305 = "0.11"
 rustls = { version = "0.23", default-features = false }
 rustls-rustcrypto = "0.1.0-pre.0"
 
-# 协议与编解码
-base64 = "0.22"
-blake3 = { version = "1.8", default-features = false, features = ["std"] }
+# 协议与编解码（base64 / blake3 / postcard 均由 nndesk-proto 统一提供）
 bytes = "1"
 hex = "0.4"
-postcard = { version = "1.2", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "serde"] }

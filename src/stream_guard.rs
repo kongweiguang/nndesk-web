@@ -8,7 +8,7 @@
 //!
 //! @author kongweiguang
 
-use nndesk_protocol::VIDEO_FRAME_HEADER_SIZE;
+use nndesk_proto::VIDEO_FRAME_HEADER_SIZE;
 
 /// 浏览器端 Plane 2 视频 `accept_uni` 最大并发流上限（与桌面端 `video_receiver.rs` 对齐）。
 pub const MAX_CONCURRENT_VIDEO_RECEIVERS: usize = 16;

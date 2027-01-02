@@ -2,17 +2,15 @@
 //!
 //! @author kongweiguang
 
-use nndesk_domain::{
-    CursorCaptureMode, CursorMode, CursorPresentation, DeviceOs, EndpointIdentity, LinkDiagReport,
-    LinkPathMode, LocalEnvStatus, NatTopologyKind, TransferId,
-};
-use nndesk_protocol::{
+use nndesk_proto::{
     AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ControlMessage, CursorBitmap,
-    CursorPresentationUpdate, CursorStateUpdate, CursorStreamScope, DatagramPacket,
-    FEAT_CURSOR_PRESENTATION, FEAT_TRANSFER_RESOLVED_PATH, FileTransferFrame, FrameFlags, KeyState,
-    MAX_APP_PATH_BYTES, MobileViewportFitParams, ModifierFlags, PeerCapabilitiesExtInfo,
-    ReliableInputEvent, VideoFrameHeader, WebRtcChannelKind, WebRtcSignalKind, WireVideoCodec,
-    compute_auth_proof_digest, decode_bulk_frame, encode_control_frame,
+    CursorCaptureMode, CursorMode, CursorPresentation, CursorPresentationUpdate, CursorStateUpdate,
+    CursorStreamScope, DatagramPacket, DeviceOs, EndpointIdentity, FEAT_CURSOR_PRESENTATION,
+    FEAT_TRANSFER_RESOLVED_PATH, FileTransferFrame, FrameFlags, KeyState, LinkDiagReport,
+    LinkPathMode, LocalEnvStatus, MAX_APP_PATH_BYTES, MobileViewportFitParams, ModifierFlags,
+    NatTopologyKind, PeerCapabilitiesExtInfo, ReliableInputEvent, TransferId, VideoFrameHeader,
+    WebRtcChannelKind, WebRtcSignalKind, WireVideoCodec, compute_auth_proof_digest,
+    decode_bulk_frame, encode_control_frame,
 };
 use nndesk_web::codec::{
     STREAMING_FILE_CHUNK_BYTES, StreamingBlake3, WebDcReassembler, decode_control_frame_tolerant,
@@ -32,7 +30,7 @@ use nndesk_web::session_auth::{
     CREDENTIAL_AUTH_FAILED_REASON, TRUSTED_PEER_CREDENTIAL, WebAuthRetryState, WebConnectConfig,
 };
 use nndesk_web::ticket::{
-    WebPeerAddress, WebShareTicket, generate_secret_key_hex, parse_assist_share_input,
+    ShareTicket, TicketPeerAddress, generate_secret_key_hex, parse_assist_share_input,
     public_endpoint_id_from_secret,
 };
 use uuid::Uuid;
@@ -56,8 +54,8 @@ fn ed25519_identity_generation_and_derivation() {
 fn share_ticket_roundtrip_and_smart_pin_extract() {
     let sk = generate_secret_key_hex();
     let ep = public_endpoint_id_from_secret(&sk).expect("pk");
-    let ticket = WebShareTicket {
-        address: WebPeerAddress {
+    let ticket = ShareTicket {
+        address: TicketPeerAddress {
             endpoint_id: EndpointIdentity::parse(&ep).expect("valid ep"),
             direct_addrs: vec!["192.168.1.20:51820".to_owned()],
             relay_url: Some("https://desk.example.com/relay".to_owned()),
@@ -493,12 +491,12 @@ fn streaming_64kib_file_transfer_and_bulk_mux() {
         assert_eq!(decoded_bulk, bulk);
     }
 
-    let expected_hex = hex::encode(blake3::hash(&file_bytes).as_bytes());
-    assert_eq!(hasher.total_bytes(), total_len as u64);
-    assert_eq!(hasher.finalize_hex(), expected_hex);
+    let expected_hex = hex::encode(nndesk_proto::blake3_hash(&file_bytes));
+    assert_eq!(hasher.bytes_hashed(), total_len as u64);
+    assert_eq!(hex::encode(hasher.finalize()), expected_hex);
 
     let complete_bytes =
-        encode_file_complete_bulk_frame(&tid, &hasher.finalize_hex()).expect("complete");
+        encode_file_complete_bulk_frame(&tid, &hex::encode(hasher.finalize())).expect("complete");
     let BulkFrame::FileTransfer(FileTransferFrame::Complete { blake3_hash, .. }) =
         decode_bulk_frame(&complete_bytes).expect("decode complete")
     else {
@@ -899,7 +897,7 @@ fn sanitize_resolved_path_handles_cross_platform_boundaries_and_control_chars() 
 /// 文字模式只约束本次协商，默认配置仍允许 4K 与 HEVC，且不需要第二份 WASM。
 #[test]
 fn text_mode_is_opt_in_and_consistent_across_hello_and_profile() {
-    use nndesk_domain::VideoCodecKind;
+    use nndesk_proto::VideoCodecKind;
     for enabled in [true, false] {
         let cfg: WebConnectConfig = serde_json::from_value(serde_json::json!({
             "endpoint_id": "a".repeat(64),

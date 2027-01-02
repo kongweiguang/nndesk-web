@@ -3,9 +3,9 @@
 //! @author kongweiguang
 
 use js_sys::{Object, Reflect, Uint8Array};
-use nndesk_domain::{LinkDiagReport, PeerNetEnvSnapshot, matches_app_query};
-use nndesk_protocol::{
-    ControlMessage, DatagramPacket, IdrReason, MobileViewportFitParams, WebRtcSignalKind,
+use nndesk_proto::{
+    ControlMessage, DatagramPacket, IdrReason, LinkDiagReport, MobileViewportFitParams,
+    PeerNetEnvSnapshot, WebRtcSignalKind, matches_app_query,
 };
 use wasm_bindgen::prelude::*;
 
@@ -23,8 +23,7 @@ use crate::session::{
 };
 use crate::stream_guard::try_js_u53_checked;
 use crate::ticket::{
-    WebShareTicket, generate_secret_key_hex, parse_assist_share_input,
-    public_endpoint_id_from_secret,
+    ShareTicket, generate_secret_key_hex, parse_assist_share_input, public_endpoint_id_from_secret,
 };
 
 /// WASM 模块加载时自动安装 panic hook，将 Rust panic 栈可读地输出到浏览器控制台。
@@ -87,7 +86,7 @@ pub fn wasm_parse_share_input(raw: &str) -> Result<JsValue, JsValue> {
 /// 解码 `nnd1:` 分享票据为结构化 JS 对象。
 #[wasm_bindgen]
 pub fn wasm_decode_ticket(raw: &str) -> Result<JsValue, JsValue> {
-    let ticket = WebShareTicket::decode(raw).map_err(js_err)?;
+    let ticket = ShareTicket::decode(raw).map_err(|e| js_err(e.to_string()))?;
     serde_wasm_bindgen::to_value(&ticket).map_err(|e| js_err(e.to_string()))
 }
 

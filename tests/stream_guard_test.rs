@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use nndesk_protocol::{BulkChannelKind, MAX_BULK_FRAME_BYTES, MAX_VIDEO_PAYLOAD_BYTES};
+use nndesk_proto::{BulkChannelKind, MAX_BULK_FRAME_BYTES, MAX_VIDEO_PAYLOAD_BYTES};
 use nndesk_web::codec::{
     encode_file_chunk_bulk_frame, encode_mouse_button_frame, wrap_webrtc_bulk_framed,
 };

@@ -5,7 +5,7 @@
 //!
 //! @author kongweiguang
 
-use nndesk_protocol::MAX_APP_PATH_BYTES;
+use nndesk_proto::MAX_APP_PATH_BYTES;
 
 /// 对齐主仓上传确认的路径校验规则，在构造 JS 字符串前拦截空值、超长与控制字符，
 /// 非法路径降级忽略而不中断合法的断点续传。

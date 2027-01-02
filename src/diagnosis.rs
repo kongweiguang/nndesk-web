@@ -5,10 +5,11 @@
 //!
 //! @author kongweiguang
 
-use nndesk_domain::{
-    AiPromptRole, LinkDiagReport, LinkDiagnosis, LocalEnvDiagnosis, PeerNetEnvSnapshot,
-    ProxyRuleFlavor, build_ai_troubleshoot_prompt, build_local_ai_troubleshoot_prompt,
-    build_proxy_direct_rules, diagnose_link, diagnose_local_env,
+use nndesk_proto::{
+    AiPromptRole, LinkDiagReport, LinkDiagnosis, LocalEnvDiagnosis, NatTopologyKind,
+    PeerNetEnvSnapshot, ProxyRuleFlavor, build_ai_troubleshoot_prompt,
+    build_local_ai_troubleshoot_prompt, build_proxy_direct_rules, diagnose_link,
+    diagnose_local_env,
 };
 use serde::{Deserialize, Serialize};
 
@@ -101,7 +102,7 @@ pub fn evaluate_web_local_diagnosis(
 /// 浏览器本地环境快照构造函数（浏览器沙箱不直接接触网卡/TUN，固定标注为 Web 环境）。
 pub fn default_browser_net_env() -> PeerNetEnvSnapshot {
     PeerNetEnvSnapshot {
-        nat_kind: nndesk_domain::NatTopologyKind::Unknown,
+        nat_kind: NatTopologyKind::Unknown,
         has_global_ipv6: false,
         tun_interface: None,
         proxy_detected: false,

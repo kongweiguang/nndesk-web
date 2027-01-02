@@ -9,9 +9,8 @@
 //! @author kongweiguang
 
 use iroh::endpoint::{Connection, RecvStream, SendStream};
-use nndesk_domain::AccessMode;
-use nndesk_protocol::{
-    AuthMethod, ControlMessage, MAX_CONTROL_FRAME_BYTES, PeerCapabilitiesExtInfo,
+use nndesk_proto::{
+    AccessMode, AuthMethod, ControlMessage, MAX_CONTROL_FRAME_BYTES, PeerCapabilitiesExtInfo,
     SessionTakeoverConflict, encode_control_frame, try_decode_control_frame_tolerant,
 };
 

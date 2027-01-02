@@ -2,8 +2,9 @@
 //!
 //! @author kongweiguang
 
-use nndesk_domain::AccessMode;
-use nndesk_protocol::{ControlMessage, FEAT_SAME_ACCOUNT_TAKEOVER, SessionTakeoverConflict};
+use nndesk_proto::{
+    AccessMode, ControlMessage, FEAT_SAME_ACCOUNT_TAKEOVER, SessionTakeoverConflict,
+};
 use nndesk_web::session_auth::{
     WebConnectConfig, negotiation_rejection, takeover_conflict_payload,
 };

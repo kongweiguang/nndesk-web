@@ -1,6 +1,6 @@
 //! nnDesk 零安装浏览器主控端 WASM 核心（`nndesk-web`）。
 //!
-//! 本 crate 通过相对路径仅依赖 `nndesk-domain` 与 `nndesk-protocol`（零 `nndesk-application` 依赖），
+//! 本 crate 通过相对路径仅依赖 `nndesk-proto`（零 `nndesk-application` 依赖），
 //! 在 `wasm32-unknown-unknown` 上使用纯 Rust RFC 9001 QUIC `CryptoProvider` 驱动 `iroh` 1.x 中继会话，
 //! 并在宿主平台上提供全量纯 Rust 协议/加解密/分片单元测试能力。
 //!
@@ -16,7 +16,6 @@ mod quic_crypto_hp;
 pub mod session_auth;
 pub mod stream_guard;
 pub mod ticket;
-pub mod video_epoch_gate;
 
 #[cfg(target_arch = "wasm32")]
 pub mod session;

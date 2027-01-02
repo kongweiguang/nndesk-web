@@ -3,19 +3,20 @@
 //! 设计原因：彻底摒弃 OpenUU 旧版全量 JSON-FFI（大图/热路径反复 JSON 序列化 + Base64 膨胀）
 //! 与 `file.arrayBuffer()` 全量读入内存导致 OOM 的缺陷：
 //! - 热路径视频帧头（28B）、音频/鼠标 Datagram 与 64 KiB 文件分块全部走原生定长二进制 / `postcard`；
-//! - `StreamingBlake3` 随 `file.stream().getReader()` 每 64 KiB 增量更新，内存占用恒定 O(1)；
-//! - WebRTC DataChannel 9 字节头 15 KiB 分片/重组 100% 直接复用 `nndesk_protocol::webrtc_chunk`；
-//! - `nndesk-bulk` 多路复用采用与 `@transport-net` (#23) 约定的 `[1B BulkChannelKind][4B BE stream_id]` + `encode_bulk_frame`。
+//! - `StreamingBlake3` 与 WebRTC `nndesk-bulk` 复用编解码直接复用 `nndesk-proto` 唯一真值源；
+//! - WebRTC DataChannel 9 字节头 15 KiB 分片/重组 100% 直接复用 `nndesk_proto::protocol::webrtc_chunk`。
 //!
 //! @author kongweiguang
 
-use nndesk_domain::TransferId;
-use nndesk_protocol::{
+pub use nndesk_proto::StreamingBlake3;
+use nndesk_proto::{
     BulkChannelKind, BulkFrame, ControlMessage, DatagramPacket, FileBrowserFrame,
     FileTransferFrame, KeyState, MAX_BULK_FRAME_BYTES, MouseButton, NormalizedCoord,
-    ReliableInputEvent, VideoFrameHeader, WebRtcChannelKind, WebRtcReassembler, decode_bulk_frame,
-    encode_bulk_frame, encode_control_frame, split_webrtc_message,
-    try_decode_control_frame_tolerant, xorshift64_payload,
+    ReliableInputEvent, TransferId, VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader,
+    WEBRTC_BULK_MUX_PREFIX_SIZE, WebRtcChannelKind, WebRtcReassembler,
+    decode_webrtc_bulk_mux as proto_decode_webrtc_bulk_mux, encode_bulk_frame,
+    encode_control_frame, encode_webrtc_bulk_mux as proto_encode_webrtc_bulk_mux,
+    split_webrtc_message, try_decode_control_frame_tolerant, xorshift64_payload,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -58,8 +59,8 @@ pub mod u64_decimal {
 /// 浏览器流式文件传输默认分块大小（64 KiB），确保大文件上传/下载内存恒定 < 4 MiB。
 pub const STREAMING_FILE_CHUNK_BYTES: usize = 64 * 1024;
 
-/// WebRTC `nndesk-bulk` 复用前缀长度：`[1B BulkChannelKind][4B BE stream_id]`。
-pub const WEBRTC_BULK_MUX_HEADER_LEN: usize = 5;
+/// WebRTC `nndesk-bulk` 复用前缀长度：`[1B BulkChannelKind][4B BE stream_id]`（透传协议常量）。
+pub const WEBRTC_BULK_MUX_HEADER_LEN: usize = WEBRTC_BULK_MUX_PREFIX_SIZE;
 
 /// 供 JS 使用的定长视频帧头解析结果（避免任何 JSON 包装）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -87,51 +88,8 @@ impl From<VideoFrameHeader> for ParsedVideoHeader {
             flags: h.flags,
             payload_len: h.payload_len,
             encode_time_us: h.encode_time_us,
-            header_len: nndesk_protocol::VIDEO_FRAME_HEADER_SIZE,
+            header_len: VIDEO_FRAME_HEADER_SIZE,
         }
-    }
-}
-
-/// 供前端无损流式计算大文件校验和的增量 BLAKE3 哈希器（单实例仅占数 KB 状态）。
-pub struct StreamingBlake3 {
-    hasher: blake3::Hasher,
-    total_bytes: u64,
-}
-
-impl Default for StreamingBlake3 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl StreamingBlake3 {
-    /// 创建全新的增量 BLAKE3 哈希器。
-    pub fn new() -> Self {
-        Self {
-            hasher: blake3::Hasher::new(),
-            total_bytes: 0,
-        }
-    }
-
-    /// 喂入单个分块（如 64 KiB），更新内部状态与累计字节数。
-    pub fn update(&mut self, chunk: &[u8]) {
-        self.hasher.update(chunk);
-        self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
-    }
-
-    /// 返回当前已喂入的累计字节数。
-    pub fn total_bytes(&self) -> u64 {
-        self.total_bytes
-    }
-
-    /// 计算最终 32 字节摘要（可重复调用且不破坏内部状态，便于断点校验）。
-    pub fn finalize_bytes(&self) -> [u8; 32] {
-        *self.hasher.finalize().as_bytes()
-    }
-
-    /// 计算最终 64 字符小写十六进制摘要。
-    pub fn finalize_hex(&self) -> String {
-        hex::encode(self.finalize_bytes())
     }
 }
 
@@ -272,21 +230,13 @@ pub fn encode_diag_probe_request(
     })
 }
 
-/// 编码 WebRTC `nndesk-bulk` 多路复用载荷：`[1B BulkChannelKind][4B BE stream_id]` + `encode_bulk_frame`。
-///
-/// 设计原因：单条 WebRTC `nndesk-bulk` DataChannel 需同时承载文件传输与文件浏览子流，
-/// 与 `@transport-net` (#23) 约定浏览器使用奇数 `stream_id`、被控端使用偶数 `stream_id`，彻底避免碰撞。
+/// 编码 WebRTC `nndesk-bulk` 多路复用载荷（直接委托 `nndesk_proto::encode_webrtc_bulk_mux`）。
 pub fn encode_webrtc_bulk_mux(
     kind: BulkChannelKind,
     stream_id: u32,
     frame: &BulkFrame,
 ) -> Result<Vec<u8>, String> {
-    let framed = encode_bulk_frame(frame).map_err(|err| err.to_string())?;
-    let mut out = Vec::with_capacity(WEBRTC_BULK_MUX_HEADER_LEN + framed.len());
-    out.push(kind as u8);
-    out.extend_from_slice(&stream_id.to_be_bytes());
-    out.extend_from_slice(&framed);
-    Ok(out)
+    proto_encode_webrtc_bulk_mux(kind, stream_id, frame).map_err(|err| err.to_string())
 }
 
 /// 直接为已编码的 `BulkFrame` 附加 5B WebRTC `nndesk-bulk` 复用前缀，避免对 64 KiB 分块重复反序列化再编码。
@@ -324,16 +274,9 @@ pub fn wrap_webrtc_bulk_framed(
     Ok(out)
 }
 
-/// 解码 WebRTC `nndesk-bulk` 多路复用载荷，返回 `(BulkChannelKind, stream_id, BulkFrame)`。
+/// 解码 WebRTC `nndesk-bulk` 多路复用载荷（直接委托 `nndesk_proto::decode_webrtc_bulk_mux`）。
 pub fn decode_webrtc_bulk_mux(bytes: &[u8]) -> Result<(BulkChannelKind, u32, BulkFrame), String> {
-    if bytes.len() < WEBRTC_BULK_MUX_HEADER_LEN {
-        return Err("WebRTC bulk 复用头不足 5 字节".to_owned());
-    }
-    let kind = BulkChannelKind::from_byte(bytes[0]).map_err(|err| err.to_string())?;
-    let stream_id = u32::from_be_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
-    let frame =
-        decode_bulk_frame(&bytes[WEBRTC_BULK_MUX_HEADER_LEN..]).map_err(|err| err.to_string())?;
-    Ok((kind, stream_id, frame))
+    proto_decode_webrtc_bulk_mux(bytes).map_err(|err| err.to_string())
 }
 
 /// 便捷构造单个 64 KiB 文件上传分块 `BulkFrame::FileTransfer(FileTransferFrame::Chunk)` 线缆帧。

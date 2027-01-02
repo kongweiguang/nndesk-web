@@ -12,14 +12,16 @@ use std::sync::Arc;
 
 use iroh::endpoint::{Connection, VarInt};
 use js_sys::{Array, Function, Uint8Array};
-use nndesk_protocol::{MAX_VIDEO_PAYLOAD_BYTES, VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader};
+use nndesk_proto::{
+    EpochAdvanceResult, MAX_VIDEO_PAYLOAD_BYTES, VIDEO_FRAME_HEADER_SIZE, VideoEpochGate,
+    VideoFrameHeader,
+};
 use tokio::sync::Semaphore;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::session::IrohChunkReader;
 use crate::stream_guard::{MAX_CONCURRENT_VIDEO_RECEIVERS, read_bounded_payload};
-use crate::video_epoch_gate::{VideoEpochGate, VideoStreamPrefixOutcome};
 
 /// 启动 Plane 2 视频 `accept_uni` 接收循环，强制并发上限与代际早停。
 pub(super) fn spawn_video_pump(conn: Connection, on_video: Function) {
@@ -33,7 +35,7 @@ pub(super) fn spawn_video_pump(conn: Connection, on_video: Function) {
                 continue;
             };
             // 必须在首次 await 读首块之前捕获代际，防止旧代次无前导慢流被误标为新代次。
-            let initial_gen = epoch_gate.borrow().current();
+            let initial_gen = epoch_gate.borrow().current_generation();
             let vid_cb = Arc::clone(&on_vid_cb);
             let gate = Rc::clone(&epoch_gate);
             spawn_local(async move {
@@ -43,19 +45,25 @@ pub(super) fn spawn_video_pump(conn: Connection, on_video: Function) {
                     return;
                 }
                 let mut stream_gen = initial_gen;
-                let mut have_header = match gate.borrow_mut().on_stream_first_block(&hdr_buf) {
-                    VideoStreamPrefixOutcome::AcceptedEpoch(next_gen) => {
-                        stream_gen = next_gen;
+                let mut have_header = match gate.borrow_mut().try_consume_prefix(&hdr_buf) {
+                    Some(EpochAdvanceResult::AcceptedCurrent { generation, .. }) => {
+                        stream_gen = generation;
                         false
                     }
-                    VideoStreamPrefixOutcome::DropStaleEpoch => {
+                    Some(EpochAdvanceResult::Advanced { new_generation, .. }) => {
+                        stream_gen = new_generation;
+                        false
+                    }
+                    Some(
+                        EpochAdvanceResult::RejectedStale { .. } | EpochAdvanceResult::InvalidZero,
+                    ) => {
                         let _ = stream.stop(VarInt::from_u32(0));
                         return;
                     }
-                    VideoStreamPrefixOutcome::NotEpochPrefix => true,
+                    None => true,
                 };
                 loop {
-                    if !gate.borrow().is_current(stream_gen) {
+                    if gate.borrow().current_generation() != stream_gen {
                         let _ = stream.stop(VarInt::from_u32(0));
                         break;
                     }
@@ -76,14 +84,14 @@ pub(super) fn spawn_video_pump(conn: Connection, on_video: Function) {
                         &mut reader,
                         header.payload_len as usize,
                         MAX_VIDEO_PAYLOAD_BYTES as usize,
-                        || gate.borrow().is_current(stream_gen),
+                        || gate.borrow().current_generation() == stream_gen,
                     )
                     .await
                     else {
                         let _ = stream.stop(VarInt::from_u32(0));
                         break;
                     };
-                    if !gate.borrow().is_current(stream_gen) {
+                    if gate.borrow().current_generation() != stream_gen {
                         let _ = stream.stop(VarInt::from_u32(0));
                         break;
                     }

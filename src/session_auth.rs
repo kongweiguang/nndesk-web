@@ -6,15 +6,13 @@
 //!
 //! @author kongweiguang
 
-use nndesk_domain::{
-    AccessMode, BitrateMode, ChromaSubsampling, ColorDepth, CursorMode, DeviceOs, QualityPreset,
-    StreamProfile, VideoCodecKind,
-};
-use nndesk_protocol::{
-    AuthMethod, AuthProof, CodecCapabilities, ControlMessage, FEAT_APPS_CATALOG_V2,
+use nndesk_proto::{
+    AccessMode, AuthMethod, AuthProof, BitrateMode, ChromaSubsampling, CodecCapabilities,
+    ColorDepth, ControlMessage, CursorMode, DeviceOs, DisplayDescriptor, FEAT_APPS_CATALOG_V2,
     FEAT_CURSOR_PRESENTATION, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER,
-    FEAT_SAME_ACCOUNT_TAKEOVER, FEAT_WEBRTC_SIGNAL, HandshakeHello, PROTOCOL_VERSION,
-    PeerCapabilitiesExtInfo, SessionTakeoverConflict, compute_auth_proof_digest,
+    FEAT_SAME_ACCOUNT_TAKEOVER, FEAT_WEBRTC_SIGNAL, HandshakeHello, HostPlatformCapabilities,
+    PROTOCOL_VERSION, PeerCapabilitiesExtInfo, QualityPreset, SessionTakeoverConflict,
+    StreamNegotiation, StreamProfile, VideoCodecKind, compute_auth_proof_digest,
 };
 use serde::{Deserialize, Serialize};
 
@@ -217,13 +215,13 @@ pub struct SessionBootstrapSummary {
     pub granted_mode: AccessMode,
     pub remote_os: Option<DeviceOs>,
     pub remote_host_name: Option<String>,
-    pub remote_capabilities: Option<nndesk_protocol::HostPlatformCapabilities>,
+    pub remote_capabilities: Option<HostPlatformCapabilities>,
     pub peer_ext: Option<PeerCapabilitiesExtInfo>,
     /// 是否显式协商了现代 `FEAT_CURSOR_PRESENTATION` 光标呈现协议。
     #[serde(default)]
     pub cursor_presentation_supported: bool,
-    pub displays: Vec<nndesk_protocol::DisplayDescriptor>,
-    pub negotiated: nndesk_protocol::StreamNegotiation,
+    pub displays: Vec<DisplayDescriptor>,
+    pub negotiated: StreamNegotiation,
 }
 
 fn default_client_name() -> String {

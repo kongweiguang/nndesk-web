@@ -14,7 +14,7 @@ use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr,
 };
 use js_sys::{Function, Uint8Array};
-use nndesk_protocol::{
+use nndesk_proto::{
     BulkChannelKind, DatagramPacket, MAX_BULK_FRAME_BYTES, MAX_CONTROL_FRAME_BYTES, PROTOCOL_ALPN,
     try_decode_control_frame_tolerant,
 };

@@ -1944,23 +1944,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "nndesk-domain"
+name = "nndesk-proto"
 version = "0.1.62"
 dependencies = [
- "chrono",
- "serde",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
-name = "nndesk-protocol"
-version = "0.1.62"
-dependencies = [
+ "base64 0.22.1",
  "blake3",
- "nndesk-domain",
+ "chrono",
  "postcard",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -1972,8 +1964,6 @@ dependencies = [
  "aead 0.6.1",
  "aes 0.9.4",
  "aes-gcm 0.11.1",
- "base64 0.22.1",
- "blake3",
  "bytes",
  "chacha20poly1305",
  "chrono",
@@ -1982,9 +1972,7 @@ dependencies = [
  "hex",
  "iroh",
  "js-sys",
- "nndesk-domain",
- "nndesk-protocol",
- "postcard",
+ "nndesk-proto",
  "rustls",
  "rustls-rustcrypto",
  "serde",

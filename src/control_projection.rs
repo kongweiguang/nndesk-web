@@ -7,9 +7,9 @@
 //!
 //! @author kongweiguang
 
-use nndesk_domain::{CursorCaptureMode, CursorFallbackReason, CursorMode, CursorPresentation};
-use nndesk_protocol::{
-    ControlMessage, CursorBitmap, CursorPresentationUpdate, CursorStateUpdate, CursorStreamScope,
+use nndesk_proto::{
+    ControlMessage, CursorBitmap, CursorCaptureMode, CursorFallbackReason, CursorMode,
+    CursorPresentation, CursorPresentationUpdate, CursorStateUpdate, CursorStreamScope,
     FEAT_CURSOR_PRESENTATION, PeerCapabilitiesExtInfo,
 };
 use serde::{Deserialize, Serialize};

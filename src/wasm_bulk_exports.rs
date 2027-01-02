@@ -6,8 +6,7 @@
 //! @author kongweiguang
 
 use js_sys::{Array, Object, Reflect, Uint8Array};
-use nndesk_domain::TransferId;
-use nndesk_protocol::{BulkFrame, FileBrowserFrame, FileTransferFrame, decode_bulk_frame};
+use nndesk_proto::{BulkFrame, FileBrowserFrame, FileTransferFrame, TransferId, decode_bulk_frame};
 use wasm_bindgen::prelude::*;
 
 use crate::codec::{
@@ -113,7 +112,7 @@ impl WasmBlake3Hasher {
 
     /// 返回 64 字符小写十六进制最终摘要。
     pub fn finalize_hex(&self) -> String {
-        self.inner.finalize_hex()
+        hex::encode(self.inner.finalize())
     }
 }
 

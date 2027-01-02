@@ -7,7 +7,7 @@ use std::rc::Rc;
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use iroh::{Endpoint, EndpointAddr};
 use js_sys::Function;
-use nndesk_protocol::PROTOCOL_ALPN;
+use nndesk_proto::PROTOCOL_ALPN;
 use tokio::sync::Notify;
 use wasm_bindgen::prelude::*;
 use web_sys::AbortSignal;
